@@ -55,8 +55,7 @@ class PPOMangaOCR:
         paths=offset.Execute(area*ratio/perimeter)
         return np.asarray(paths[0],dtype=np.float32) if len(paths)==1 else None
 
-    def detect(self, pil_img):
-        img=np.array(pil_img.convert("RGB"))
+    def _detect_region(self, img):
         # v12.3 精确模式：尽量把漫画页面保持在更高检测分辨率。
         # 旧版对长页面使用面积缩放，容易让细小竖排字在检测前就被压小。
         H,W=img.shape[:2]
@@ -64,7 +63,7 @@ class PPOMangaOCR:
         ratio=min(1.0,target_long/max(H,W))
         rh=max(int(round(H*ratio/32)*32),32)
         rw=max(int(round(W*ratio/32)*32),32)
-        inp=cv2.resize(img,(rw,rh)).astype(np.float32)/255.0
+        inp=cv2.resize(img,(rw,rh),interpolation=cv2.INTER_AREA if ratio<1 else cv2.INTER_LINEAR).astype(np.float32)/255.0
         inp=(inp-np.array([0.485,0.456,0.406],dtype=np.float32))/np.array([0.229,0.224,0.225],dtype=np.float32)
         pred=self.det_sess.run(None,{self.det_input:inp.transpose((2,0,1))[None,...]})[0]
         pred=np.asarray(pred)
@@ -87,8 +86,10 @@ class PPOMangaOCR:
             _,(bw,bh),_=rect
             if min(bw,bh)<3: continue
             q=cv2.boxPoints(rect).astype(np.float32)
-            q[:,0]=np.clip(np.round(q[:,0]/rw*W),0,W)
-            q[:,1]=np.clip(np.round(q[:,1]/rh*H),0,H)
+            # The probability map can have a different resolution from the input.
+            ph,pw=pred_map.shape[:2]
+            q[:,0]=np.clip(np.round(q[:,0]/max(1,pw)*W),0,W)
+            q[:,1]=np.clip(np.round(q[:,1]/max(1,ph)*H),0,H)
             xs,ys=q[:,0],q[:,1]
             x1,y1,x2,y2=int(min(xs)),int(min(ys)),int(max(xs)),int(max(ys))
             if x2-x1<4 or y2-y1<4: continue
@@ -96,6 +97,64 @@ class PPOMangaOCR:
         # stable top-to-bottom/left-to-right order before recognition
         boxes.sort(key=lambda b:(b[1],b[0]))
         return boxes
+
+    @staticmethod
+    def _tile_starts(length, size, step):
+        if length <= size:
+            return [0]
+        starts=list(range(0,length-size+1,step))
+        if starts[-1] != length-size:
+            starts.append(length-size)
+        return starts
+
+    @staticmethod
+    def _dedup_boxes(boxes):
+        def area(b):
+            return max(0,b[2]-b[0])*max(0,b[3]-b[1])
+        kept=[]
+        # Prefer a complete larger box when two passes see nearly the same text.
+        for b in sorted(set(boxes),key=lambda b:(-area(b),b[1],b[0])):
+            duplicate=False
+            for a in kept:
+                inter=max(0,min(a[2],b[2])-max(a[0],b[0]))*max(0,min(a[3],b[3])-max(a[1],b[1]))
+                aa,ba=area(a),area(b)
+                if inter/max(1,aa+ba-inter)>=0.68 or (
+                    inter/max(1,min(aa,ba))>=0.90 and min(aa,ba)/max(1,max(aa,ba))>=0.65
+                ):
+                    duplicate=True
+                    break
+            if not duplicate:
+                kept.append(b)
+        return sorted(kept,key=lambda b:(b[1],b[0]))
+
+    def detect(self, pil_img):
+        """Full-page context plus overlapping native-resolution tiles on large pages."""
+        img=np.asarray(pil_img.convert("RGB"))
+        h,w=img.shape[:2]
+        boxes=self._detect_region(img)
+        # Avoid excessive CPU work on ordinary pages or unusually huge webtoons.
+        if max(h,w)<=1800:
+            return self._dedup_boxes(boxes)
+        size,step=1280,960
+        ys=self._tile_starts(h,size,step)
+        xs=self._tile_starts(w,size,step)
+        if len(xs)*len(ys)>24:
+            return self._dedup_boxes(boxes)
+        for y in ys:
+            for x in xs:
+                tile=img[y:min(h,y+size),x:min(w,x+size)]
+                th,tw=tile.shape[:2]
+                try:
+                    local=self._detect_region(tile)
+                except Exception:
+                    # The full-page results remain usable if a tile fails.
+                    continue
+                for a,b,c,d in local:
+                    # Internal tile-edge detections may be truncated characters.
+                    if (x>0 and a<=8) or (y>0 and b<=8) or (x+tw<w and c>=tw-8) or (y+th<h and d>=th-8):
+                        continue
+                    boxes.append((x+a,y+b,x+c,y+d))
+        return self._dedup_boxes(boxes)
 
     def _recognize_once(self, crop, variant='orig'):
         c=np.asarray(crop.convert("RGB"))
@@ -109,6 +168,8 @@ class PPOMangaOCR:
             clahe=cv2.createCLAHE(clipLimit=2.0,tileGridSize=(8,8))
             g=clahe.apply(g)
             c=np.repeat(g[...,None],3,axis=2)
+        elif variant == 'invert':
+            c=255-c
         if c.shape[0]>c.shape[1]:
             c=cv2.rotate(c,cv2.ROTATE_90_COUNTERCLOCKWISE)
         ch,cw=c.shape[:2]
@@ -122,20 +183,30 @@ class PPOMangaOCR:
         if logits.ndim==3:
             logits=logits[0]
         # CTC greedy + 平均 top-1 概率，供多路识别择优。
-        z=logits-logits.max(axis=-1,keepdims=True)
-        prob=np.exp(z); prob=prob/prob.sum(axis=-1,keepdims=True)
-        idx=np.argmax(logits,axis=-1)
-        confs=[]
-        out=[]; prev=0
+        text,conf=self._decode_ctc(logits)
+        return text,conf
+
+    def _decode_ctc(self, logits):
+        # Some exported models already return softmax probabilities.
+        if logits.ndim!=2 or not logits.size or not np.isfinite(logits).all():
+            return '',0.0
+        if logits.min()>=0 and logits.max()<=1.0001 and np.allclose(logits.sum(axis=-1),1,atol=0.01):
+            prob=logits
+        else:
+            z=logits-logits.max(axis=-1,keepdims=True)
+            prob=np.exp(z); prob=prob/prob.sum(axis=-1,keepdims=True)
+        idx=np.argmax(prob,axis=-1)
+        confs=[]; out=[]; prev=0
         for pos,i0 in enumerate(idx):
             i=int(i0)
-            conf=float(prob[pos,i]) if pos < len(prob) else 0.0
-            if i==0 or i==prev:
-                prev=i
+            conf=float(prob[pos,i])
+            if i==prev:
+                if i!=0 and 0<i<len(self.vocab) and confs:
+                    confs[-1]=max(confs[-1],conf)
                 continue
-            if 0<=i<len(self.vocab):
-                out.append(self.vocab[i]); confs.append(conf)
             prev=i
+            if 0<i<len(self.vocab):
+                out.append(self.vocab[i]); confs.append(conf)
         text="".join(out).strip()
         conf=float(sum(confs)/len(confs)) if confs else 0.0
         return text,conf
@@ -158,16 +229,25 @@ class PPOMangaOCR:
         text,conf=self._recognize_once(c,'orig')
         candidates=[(text,conf,'orig')]
         if self._ocr_suspicious(text,conf,c.size):
-            for v in ('gray','clahe'):
+            variants=['gray','clahe']
+            # White lettering on a predominantly dark crop can benefit from inversion.
+            gray=cv2.cvtColor(np.asarray(c),cv2.COLOR_RGB2GRAY)
+            if float(np.median(gray))<105:
+                variants.append('invert')
+            for v in variants:
                 try:
                     tt,cc=self._recognize_once(c,v)
                     candidates.append((tt,cc,v))
                 except Exception:
                     pass
-        # 置信度优先，同时避免把纯空白结果选为最佳。
+        # Prefer evidence across variants over a single overconfident outlier.
         candidates=[q for q in candidates if q[0]] or candidates
-        candidates.sort(key=lambda q:(q[1],len(q[0])>0), reverse=True)
-        return candidates[0][0] if candidates else ''
+        def score(q):
+            t,conf,variant=q
+            agreement=sum(1 for other in candidates if other[0]==t)-1
+            bad=sum(ch in '¤�□■' for ch in t)
+            return (conf+0.035*agreement-0.15*bad/max(1,len(t)),variant=='orig')
+        return max(candidates,key=score)[0] if candidates else ''
 
     def ocr_page(self,pil_img,progress=None):
         boxes=self.detect(pil_img)
@@ -176,7 +256,7 @@ class PPOMangaOCR:
         for i,b in enumerate(boxes,1):
             x1,y1,x2,y2=b
             # 给识别器留一点抗锯齿/字符边缘上下文。
-            pad=max(3,min(7,int(min(max(1,x2-x1),max(1,y2-y1))*0.05)))
+            pad=max(3,min(12,int(min(max(1,x2-x1),max(1,y2-y1))*0.10)))
             cb=(max(0,x1-pad),max(0,y1-pad),min(pil_img.width,x2+pad),min(pil_img.height,y2+pad))
             try:
                 text=self.recognize(pil_img.crop(cb)).strip()
