@@ -661,30 +661,18 @@ def call_chat(endpoint,key,model,prompt,timeout,maxout):
     return choice["message"]["content"],data.get("usage",{})
 
 def font_for(size, bold=False):
-    """中文覆盖优先用黑体/雅黑，避免 Meiryo 缺简体字出现口口。"""
-    root=Path(__file__).resolve().parent
-    regular=[
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyhbd.ttc",
+    """优先使用随包可变字体，确保不同 Windows 电脑的字号和字重一致。"""
+    root = Path(__file__).resolve().parent
+    bundled = [root / "NotoSansSC.ttf", root / "fonts" / "NotoSansSC.ttf"]
+    yahei = [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyhbd.ttc"]
+    candidates = bundled + (yahei[::-1] if bold else yahei) + [
         r"C:\Windows\Fonts\simhei.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
-        str(root/"NotoSansSC.ttf"),
-        str(root/"fonts"/"NotoSansSC.ttf"),
         r"C:\Windows\Fonts\meiryo.ttc",
         r"C:\Windows\Fonts\msgothic.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     ]
-    heavy=[
-        r"C:\Windows\Fonts\msyhbd.ttc",
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        str(root/"NotoSansSC.ttf"),
-        str(root/"fonts"/"NotoSansSC.ttf"),
-        r"C:\Windows\Fonts\meiryob.ttc",
-        r"C:\Windows\Fonts\msgothic.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    ]
-    for fp in (heavy if bold else regular):
+    for fp in candidates:
         if os.path.exists(fp):
             for idx in (0,1,2):
                 try:
@@ -696,7 +684,7 @@ def font_for(size, bold=False):
                     try:
                         axes=font.get_variation_axes()
                         if len(axes)==1 and axes[0]["name"]==b"Weight":
-                            font.set_variation_by_axes([700 if bold else 500])
+                            font.set_variation_by_axes([850 if bold else 600])
                     except (AttributeError, OSError, ValueError):
                         pass
                 return font
@@ -801,21 +789,31 @@ def _erase_text_boxes(img, boxes, mode='bubble'):
     img.paste(fixed,(x1,y1))
 
 
-def _wrap_horizontal_cn(draw,text,font,max_width):
-    text=str(text or '').strip()
-    if not text:return []
-    lines=[]; cur=''
-    for ch in text:
-        if ch=='\n':
-            if cur.strip():lines.append(cur.strip())
-            cur=''; continue
-        test=cur+ch
-        bb=draw.textbbox((0,0),test,font=font)
-        if cur and bb[2]-bb[0]>max_width:
-            lines.append(cur.strip()); cur=ch
-        else:
-            cur=test
-    if cur.strip(): lines.append(cur.strip())
+def _wrap_horizontal_cn(draw, text, font, max_width):
+    """数字优先整体换行，开引号跟下字、收尾标点跟上字。"""
+    def fits(value):
+        left, _, right, _ = draw.textbbox((0, 0), value, font=font)
+        return right - left <= max_width
+
+    number = r"\d+(?:[.．]\d+)*"
+    group = rf"[「『“（《【]*(?:{number}|.)[」』”）》】、，。！？：；…!?]*"
+    lines = []
+    for para in str(text or "").strip().splitlines():
+        cur = ""
+        for token in re.findall(group, para):
+            # 极窄的框内可以拆分标点组；仅在数字本身超宽时才逐位换行。
+            parts = [token]
+            if len(token) > 1 and not fits(token):
+                parts = re.findall(number + r"|.", token)
+            for part in parts:
+                for unit in (part if len(part) > 1 and not fits(part) else [part]):
+                    if cur and not fits(cur + unit):
+                        if cur.strip():
+                            lines.append(cur.strip())
+                        cur = ""
+                    cur += unit
+        if cur.strip():
+            lines.append(cur.strip())
     return lines
 
 
@@ -839,7 +837,7 @@ def _draw_styled_text(draw, xy, text, font, fill, stroke, stroke_width):
     draw.text(xy, text, font=font, fill=fill, stroke_width=stroke_width, stroke_fill=stroke)
 
 def _stroke_width(size):
-    return max(1, min(5, round(size * 0.075)))
+    return max(1, min(5, round(size * 0.05)))
 
 
 def _layout_lines(draw, text, font, width, height, vertical, paragraph):
@@ -847,9 +845,10 @@ def _layout_lines(draw, text, font, width, height, vertical, paragraph):
     sw = _stroke_width(font.size)
     gap = max(1, font.size // 12)
     if vertical:
-        chars = re.sub(r"\s+", "", text)
+        # 竖排中两个半角数字横向并排占一格，避免在列间拆开数量。
+        chars = re.findall(r"(?<![0-9])[0-9]{2}(?![0-9])|.", re.sub(r"\s+", "", text))
         # 以统一基线排字，避免标点导致整列左右跳动。
-        bounds = [font.getbbox(ch, stroke_width=sw) for ch in set(chars + "国")]
+        bounds = [font.getbbox(ch, stroke_width=sw) for ch in set(chars) | {"国"}]
         left = min(b[0] for b in bounds)
         top = min(b[1] for b in bounds)
         cw = max(b[2] for b in bounds) - left + gap
@@ -891,12 +890,15 @@ def draw_item_chinese(img, item, text):
     x1, y1, x2, y2 = box
     w, h = x2 - x1, y2 - y1
     paragraph = item.get("type") == "body_para"
-    vertical = not paragraph and (item.get("type") == "body" or h >= w * 1.18)
+    vertical = not paragraph and (item.get("type") == "body" or h >= w * 1.85)
     if not paragraph:
         text = re.sub(r"\s+", " ", text)
     pad = max(1, round(min(w, h) * (0.035 if paragraph else 0.06)))
     draw = ImageDraw.Draw(img)
-    bold = _use_bold(img, box)
+    # 短促的感叹、反问沿用漫画的重字效果，正文保持普通字重。
+    bold = _use_bold(img, box) or (
+        not paragraph and len(text) <= 20 and bool(re.search(r"[!?！？]{2,}$", text))
+    )
     low, high = 10, min(_fs(32 if paragraph else 48), w, h)
     best = None
     while low <= high:

@@ -73,6 +73,36 @@ class RenderingTests(unittest.TestCase):
                 erase.assert_not_called()
             self.assertEqual(before, im.tobytes())
 
+    def test_horizontal_numbers_stay_together(self):
+        font = app.font_for(26)
+        draw = ImageDraw.Draw(Image.new("RGB", (280, 100)))
+        width = font.getbbox("距离还剩2")[2]
+        for number in ("20", "２０", "20.5"):
+            text = f"距离还剩{number}米"
+            lines = app._wrap_horizontal_cn(draw, text, font, width)
+            self.assertEqual("".join(lines), text)
+            self.assertTrue(any(number in line for line in lines))
+        digits = "0123456789" * 2
+        lines = app._wrap_horizontal_cn(draw, digits, font, width)
+        self.assertGreater(len(lines), 1)
+        self.assertEqual("".join(lines), digits)
+
+    def test_punctuation_stays_with_dialogue(self):
+        font = app.font_for(24)
+        draw = ImageDraw.Draw(Image.new("RGB", (200, 200)))
+        lines = app._wrap_horizontal_cn(draw, "真的就这些吗！？", font, 78)
+        self.assertEqual("".join(lines), "真的就这些吗！？")
+        self.assertTrue(lines[-1].endswith("吗！？"))
+        lines = app._wrap_horizontal_cn(draw, "请看「这里」。", font, 78)
+        self.assertTrue(all(not line.endswith("「") for line in lines))
+        self.assertTrue(all(not line.startswith(("」","。")) for line in lines))
+
+    def test_short_number_in_vertical_column(self):
+        font = app.font_for(22)
+        draw = ImageDraw.Draw(Image.new("RGB", (200, 200)))
+        layout = app._layout_lines(draw, "今日20度", font, 44, 140, True, False)
+        self.assertEqual([part for _, _, part in layout], ["今", "日", "20", "度"])
+
     def test_file_formats(self):
         for ext, expected in [("bmp", "BMP"), ("tif", "TIFF"), ("png", "PNG"), ("jpg", "JPEG")]:
             encoded = app._encode_output_image(Image.new("RGB", (10,10)), "1."+ext)
