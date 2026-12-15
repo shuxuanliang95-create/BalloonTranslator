@@ -11,6 +11,10 @@ function updateControls() {
 }
 
 async function checkServices() {
+  ocrOK = false;
+  ollamaOK = false;
+  updateControls();
+  $("ocrCheck").textContent = "正在检测本地服务…";
   $("refresh").disabled = true;
   $("setup").hidden = true;
   const checks = await Promise.allSettled(["ocr","ollama"].map(async name => {

@@ -7,6 +7,12 @@
 - 仓库地址：[shuxuanliang95-create/BalloonTranslator](https://github.com/shuxuanliang95-create/BalloonTranslator)
 - 当前重点：改善 v12.6 翻译文字的大小、清晰度和醒目程度，同时保持现有功能稳定。
 
+## Windows 桌面版
+
+下载 [Windows desktop 构建](https://github.com/shuxuanliang95-create/BalloonTranslator/actions/workflows/windows-desktop.yml) 中的 **BalloonTranslator-Windows-x64**，解压后双击 `BalloonTranslator.exe`。桌面版内置 Python 和 OCR，自动检测本机 Ollama，优先选择 `hy-mt2-7b`。拖入漫画后可以一键翻译，也可以先手动校对。详见 [桌面版使用说明](WINDOWS.md)。
+
+桌面版默认用 OpenCV 擦字。需要 LaMa 或第三方接口时，可按下方步骤使用源码版。
+
 ## 快速开始：安装与使用
 
 首次使用前，请按 [INSTALL.md 安装指南](INSTALL.md) 准备 Python 3.11、Python 依赖、Ollama 本地翻译模型，以及 OCR 和 LaMa 图像修复模型。**仅下载仓库代码还不够，模型文件需要按指南单独准备。**

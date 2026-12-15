@@ -21,7 +21,11 @@ jobs:
         run: python download_ppocr_manga_models.py
       - name: Build portable EXE
         run: |
-          python -m PyInstaller --onefile --windowed --noconfirm --name BalloonTranslator --collect-all onnxruntime --collect-all webview --add-data "models;models" --add-data "NotoSansSC.ttf;." --add-data "index.html;." --add-data "app.js;." --add-data "app.css;." --add-data "desktop.html;." --add-data "desktop.js;." --add-data "desktop.css;." desktop.py
+          node --check desktop.js
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          python desktop_assets.py
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          python -m PyInstaller --onefile --windowed --icon BalloonTranslator.ico --noconfirm --name BalloonTranslator --collect-all onnxruntime --collect-all webview --add-data "models;models" --add-data "NotoSansSC.ttf;." --add-data "index.html;." --add-data "app.js;." --add-data "app.css;." --add-data "desktop.html;." --add-data "desktop.js;." --add-data "desktop.css;." desktop.py
           if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
           Copy-Item notices dist/notices -Recurse
           Copy-Item WINDOWS.md dist/

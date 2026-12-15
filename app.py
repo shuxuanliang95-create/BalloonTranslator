@@ -736,7 +736,7 @@ def _text_ink_mask(img,box):
 
     m=(mask.astype(np.uint8)*255)
     # 连接断开的抗锯齿笔画，再去掉极小噪声。
-    m=cv2.morphologyEx(m,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_RECT,(2,2)),iterations=1)
+    m=cv2.morphologyEx(m,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_RECT,(3,3)),iterations=1)
     n,lab,stats,cent=cv2.connectedComponentsWithStats(m,8)
     clean=np.zeros_like(m)
     for i in range(1,n):
@@ -744,7 +744,7 @@ def _text_ink_mask(img,box):
         if area>=2:
             clean[lab==i]=255
     # 稍微扩张，覆盖日文字符边缘，避免残留黑边。
-    clean=cv2.dilate(clean,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(3,3)),iterations=1)
+    clean=cv2.dilate(clean,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(5,5)),iterations=1)
     return clean
 
 
@@ -1607,6 +1607,29 @@ def _review_get(sid):
         return st
 
 
+def _review_bounds(img, box):
+    """在浅色气泡内补齐被检测框截断的笔画，不改动人工锁定框。"""
+    x1, y1, x2, y2 = box
+    margin = max(4, min(18, round(min(x2 - x1, y2 - y1) * 0.32)))
+    left, top, right, bottom = clip_box(box, *img.size, pad=margin)
+    gray = np.asarray(img.crop((left, top, right, bottom)).convert("L"))
+    if np.median(gray) < 210:
+        return list(box)
+    # 只扩展与框内相连的墨迹，排除贯穿裁剪边缘的气泡边框。
+    ink = (gray < 185).astype(np.uint8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
+    inside = np.unique(labels[y1-top:y2-top, x1-left:x2-left])
+    for i in inside:
+        if not i:
+            continue
+        x, y, w, h, area = map(int, stats[i])
+        if area < 3 or x == 0 or y == 0 or x+w >= right-left or y+h >= bottom-top:
+            continue
+        x1, y1 = min(x1, left+x-2), min(y1, top+y-2)
+        x2, y2 = max(x2, left+x+w+2), max(y2, top+y+h+2)
+    return list(clip_box((x1,y1,x2,y2), *img.size))
+
+
 def run_review_ocr(sid):
     st=_review_get(sid)
     if not st: return
@@ -1618,7 +1641,7 @@ def run_review_ocr(sid):
             items=run_ocr(img)
             boxes=[]
             for it in items:
-                box=list(map(int,it['box']))
+                box=_review_bounds(img, list(map(int,it['box'])))
                 boxes.append({
                     'id':it['id'],'box':box,'text':str(it.get('text') or ''),
                     'kind':auto_kind(img,box),'locked':False,
