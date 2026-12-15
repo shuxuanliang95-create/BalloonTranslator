@@ -33,7 +33,7 @@ def load_model():
         try:
             import torch
         except Exception as e:
-            raise RuntimeError('缺少 PyTorch。请先运行 install_windows_v12_1.bat。') from e
+            raise RuntimeError('PyTorch 不可用，请按 INSTALL.md 第 4 节检查安装。') from e
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         # Windows TorchScript/JIT can fail on non-ASCII paths. Copy the model to an ASCII-only
         # temporary path before loading, then keep the model in memory.

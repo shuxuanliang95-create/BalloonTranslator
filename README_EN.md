@@ -21,6 +21,14 @@ Note: the current installation script does not explicitly install PyTorch, but t
 
 **Need help?** [Installation guide](INSTALL.md) · [Report a bug](.github/ISSUE_TEMPLATE/bug_report.md) · [Contribution guide](CONTRIBUTING.md)
 
+### Batch review
+
+After OCR, check the boxes and edit the source text. Blank boxes are skipped. Text is fitted with its outline before erasing. If the translation is missing, truncated or too large, the source stays in place. Pages without any rendered translations retain their original bytes.
+
+Download the JSON review report next to the archive link. It includes box coordinates, source text, translations and the `drawn` flag. Enlarge boxes marked `layout_overflow` and run translation again. The failure counter counts affected pages. Check the report for private text before sharing it.
+
+Run `py -3.11 -m unittest -v` after installing the base dependencies. These offline tests use synthetic pages and simulated model responses.
+
 ---
 
 ## 1. About the Project

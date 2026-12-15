@@ -25,3 +25,7 @@ htmlcov/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local manga files, reports and model downloads
+/work/
+/models/

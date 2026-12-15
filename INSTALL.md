@@ -51,12 +51,12 @@ cd BalloonTranslator
 
 ```powershell
 py -3.11 --version
-py -3.11 -m pip install -U flask requests pillow numpy opencv-python onnxruntime pyclipper huggingface_hub py7zr rarfile
+py -3.11 -m pip install -r requirements.txt
 ```
 
 ### 关于 PyTorch
 
-`manga_inpaint.py` 在加载 LaMa 擦字模型时需要 PyTorch；但当前 `install_windows_v12_6.bat` 中的 pip 安装命令没有安装 `torch`。如果首次运行时出现“缺少 PyTorch”或相关导入错误，需要根据电脑的 Windows、Python 版本和 CUDA/显卡情况，从 PyTorch 官方安装说明选择匹配的安装命令。不要直接照搬不匹配的 CUDA 命令。
+`manga_inpaint.py` 在加载 LaMa 擦字模型时需要 PyTorch；但当前 `install_windows_v12_6.bat` 中的 pip 安装命令没有安装 `torch`。安装脚本会检查 PyTorch 能否导入，检查失败时仍可使用 OpenCV 回退擦字。如果首次运行时出现“缺少 PyTorch”或相关导入错误，需要根据电脑的 Windows、Python 版本和 CUDA/显卡情况，从 PyTorch 官方安装说明选择匹配的安装命令。不要直接照搬不匹配的 CUDA 命令。
 
 PyTorch 官方安装说明：https://pytorch.org/get-started/locally/
 

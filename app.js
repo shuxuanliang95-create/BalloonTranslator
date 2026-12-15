@@ -40,6 +40,8 @@ async function startReview() {
   const f = $("ocrfile").files[0];
   if (!f) { alert("先选择图片或压缩包"); return; }
   $("ocrbtn").disabled = true;
+  $("editorWrap").style.display = "none";
+  sessionId = null;
   $("ocrstatus").textContent = "正在上传并 OCR…";
   const fd = new FormData(); fd.append("file", f);
   try {
@@ -48,23 +50,24 @@ async function startReview() {
     if (!r.ok || !d.ok) throw Error(d.error || "OCR 失败");
     sessionId = d.session_id;
     pagesMeta = Array.from({ length: d.total }, (_, i) => ({ i, confirmed: false }));
-    $("editorWrap").style.display = "block";
-    await pollReview();
+    while (!await pollReview()) await new Promise(resolve => setTimeout(resolve, 700));
   } catch (e) {
     $("ocrstatus").textContent = "失败：" + e.message;
   } finally { $("ocrbtn").disabled = false; }
 }
 
 async function pollReview() {
-  if (!sessionId) return;
+  if (!sessionId) throw Error("会话已结束");
   const r = await fetch("/api/review_status/" + sessionId + "?t=" + Date.now(), { cache: "no-store" });
   const d = await r.json();
   if (!r.ok || !d.ok) throw Error(d.error || "读取失败");
   $("ocrstatus").textContent = d.message || "";
   if (d.status === "error") throw Error(d.error || d.message || "OCR 失败");
-  if (d.status === "ocr") { setTimeout(pollReview, 700); return; }
+  if (d.status === "ocr") return false;
+  $("editorWrap").style.display = "block";
   pageIndex = 0;
   await loadPage(0);
+  return true;
 }
 
 async function loadPage(i) {
@@ -89,7 +92,7 @@ function renderFilm() {
     const im = document.createElement("img");
     im.src = `/api/review_image/${sessionId}/${i}`;
     b.appendChild(im);
-    b.onclick = () => { savePage(false).then(() => loadPage(i)); };
+    b.onclick = () => switchPage(i);
     film.appendChild(b);
   });
 }
@@ -402,30 +405,44 @@ async function recognizeSelected() {
   const p = primary(); if (!p) return;
   p.text = await recognizeBox(p.box); syncSide();
 }
-async function savePage(confirmed) {
-  if (!sessionId) return;
-  await fetch(`/api/review_save/${sessionId}/${pageIndex}`, {
+async function savePage(confirmed, index = pageIndex, boxes = pageState.boxes) {
+  if (!sessionId) throw Error("请先完成 OCR");
+  const response = await fetch(`/api/review_save/${sessionId}/${index}`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ boxes: pageState.boxes, confirmed }),
+    body: JSON.stringify({ boxes, confirmed }),
   });
-  if (pagesMeta[pageIndex]) pagesMeta[pageIndex].confirmed = !!confirmed;
+  const result = await response.json();
+  if (!response.ok || !result.ok) throw Error(result.error || "保存页面失败");
+  if (pagesMeta[index]) pagesMeta[index].confirmed = !!confirmed;
 }
-async function lockPage() { await savePage(true); alert("本页已锁定"); }
+async function lockPage() {
+  try {
+    await savePage(true);
+    alert("本页已锁定");
+  } catch (e) { alert(e.message); }
+}
 async function lockAll() {
-  await savePage(true);
-  for (let i = 0; i < pagesMeta.length; i++) {
-    if (i === pageIndex) continue;
-    const r = await fetch(`/api/review_page/${sessionId}/${i}`);
-    const d = await r.json();
-    await fetch(`/api/review_save/${sessionId}/${i}`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ boxes: d.boxes || [], confirmed: true }),
-    });
-  }
-  alert("全部页面已按当前框锁定");
+  try {
+    await savePage(true);
+    for (let i = 0; i < pagesMeta.length; i++) {
+      if (i === pageIndex) continue;
+      const r = await fetch(`/api/review_page/${sessionId}/${i}`);
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw Error(d.error || "读页失败");
+      await savePage(true, i, d.boxes);
+    }
+    alert("全部页面已按当前框锁定");
+  } catch (e) { alert(e.message); }
 }
-function prevPage() { if (pageIndex > 0) savePage(false).then(() => loadPage(pageIndex - 1)); }
-function nextPage() { if (pageIndex < pagesMeta.length - 1) savePage(false).then(() => loadPage(pageIndex + 1)); }
+async function switchPage(index) {
+  if (index < 0 || index >= pagesMeta.length || index === pageIndex) return;
+  try {
+    await savePage(false);
+    await loadPage(index);
+  } catch (e) { alert(e.message); }
+}
+function prevPage() { return switchPage(pageIndex - 1); }
+function nextPage() { return switchPage(pageIndex + 1); }
 
 window.addEventListener("keydown", (e) => {
   const typing = ["INPUT", "TEXTAREA"].includes((e.target || {}).tagName);
@@ -455,12 +472,13 @@ function pushDone(name) {
 
 async function translateLocked() {
   if (!sessionId) { alert("请先 OCR 并确认框"); return; }
-  saveCfg(true); await savePage(true);
+  $("report").style.display = "none";
   $("translatebtn").disabled = true; $("download").style.display = "none";
   $("queue").innerHTML = ""; $("batchPreview").style.display = "none";
   $("barfill").style.width = "0%"; $("statTotal").textContent = "0"; $("statDone").textContent = "0"; $("statFail").textContent = "0";
   $("status").textContent = "正在按锁定框创建翻译任务…";
   try {
+    saveCfg(true); await savePage(true);
     const fd = new FormData();
     for (const k of ["endpoint", "model", "key", "batch", "maxout", "timeout"]) fd.append(k, $(k).value);
     const r = await fetch("/api/review_translate/" + sessionId, { method: "POST", body: fd });
@@ -486,11 +504,15 @@ async function pollBatch() {
     $("currentName").textContent = d.current_name ? ("第 " + (d.current || done) + " / " + total + "：" + d.current_name) : "尚未开始";
     if (done > lastCompleted) {
       lastCompleted = done;
-      if (d.current_name) pushDone(d.current_name);
+      if (d.completed_name) pushDone(d.completed_name);
       $("batchPreview").src = (d.preview_url || ("/api/task_preview/" + currentTask)) + "?t=" + Date.now();
       $("batchPreview").style.display = "block";
     }
     if (d.status === "done") {
+      if (d.report) {
+        $("report").href = d.report;
+        $("report").style.display = "inline-block";
+      }
       $("download").href = d.download; $("download").style.display = "inline-block";
       $("download").textContent = "下载完成的 ZIP / CBZ";
       $("translatebtn").disabled = false; currentTask = null; return;

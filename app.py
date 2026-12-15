@@ -2,7 +2,7 @@
 import os, io, json, zipfile, shutil, re, math, time, traceback, threading, uuid, tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from flask import Flask, request, jsonify, render_template, send_file
+from flask import Flask, request, jsonify, send_file
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance
 from PIL import ImageFilter
@@ -20,7 +20,7 @@ try:
 except Exception:
     rarfile = None
 
-APP = Flask(__name__)
+APP = Flask(__name__, static_folder=None)
 WORK = Path(__file__).resolve().parent / "work"; WORK.mkdir(exist_ok=True)
 PP_OCR = None
 TASKS = {}
@@ -570,8 +570,17 @@ def safe_json_array(text):
                 depth-=1
                 if depth==0:end=i+1;break
     if end<0:raise ValueError("JSON数组被截断")
-    s=text[start:end].replace("“",'"').replace("”",'"').replace("’","'")
-    s=re.sub(r",\s*([}\]])",r"\1",s);data=json.loads(s)
+    # 合法 JSON 内的中文引号和标点属于译文，不应被修复逻辑修改。
+    try:
+        return json.loads(text[start:end])
+    except json.JSONDecodeError:
+        pass
+    s=text[start:end]
+    s=re.sub(r",\s*([}\]])",r"\1",s)
+    try:
+        data=json.loads(s)
+    except json.JSONDecodeError:
+        data=json.loads(s.replace("“",'"').replace("”",'"'))
     if not isinstance(data,list):raise ValueError("JSON根节点不是数组")
     return data
 
@@ -620,6 +629,8 @@ def call_chat(endpoint,key,model,prompt,timeout,maxout):
         if r.status_code>=400:
             raise RuntimeError(f"Ollama HTTP {r.status_code}: {r.text[:1600]}")
         data=r.json()
+        if data.get("done_reason") == "length":
+            raise ValueError("译文被截断，请提高 Max output tokens")
         content=((data.get("message") or {}).get("content") or "").strip()
         if not content:
             raise RuntimeError(f"Ollama 未返回文本：{r.text[:800]}")
@@ -627,7 +638,9 @@ def call_chat(endpoint,key,model,prompt,timeout,maxout):
         ccount=int(data.get("eval_count") or 0)
         return content,{"prompt_tokens":pcount,"completion_tokens":ccount,"total_tokens":pcount+ccount}
 
-    url=endpoint.rstrip("/")+"/chat/completions"
+    url=endpoint.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url+="/chat/completions"
     headers={"Content-Type":"application/json"}
     if key:
         headers["Authorization"]="Bearer "+key
@@ -641,7 +654,11 @@ def call_chat(endpoint,key,model,prompt,timeout,maxout):
         if str(code)=="1301":
             raise AIRejectedError(f"服务商拒绝本次内容（1301）：{msg}",code=code,status=r.status_code,raw=raw)
         raise RuntimeError(f"HTTP {r.status_code}: {raw}")
-    data=r.json();return data["choices"][0]["message"]["content"],data.get("usage",{})
+    data=r.json()
+    choice=data["choices"][0]
+    if choice.get("finish_reason") == "length":
+        raise ValueError("译文被截断，请提高 Max output tokens 或减少批量大小")
+    return choice["message"]["content"],data.get("usage",{})
 
 def font_for(size, bold=False):
     """中文覆盖优先用黑体/雅黑，避免 Meiryo 缺简体字出现口口。"""
@@ -661,6 +678,7 @@ def font_for(size, bold=False):
         r"C:\Windows\Fonts\msyhbd.ttc",
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\simhei.ttf",
+        str(root/"NotoSansSC.ttf"),
         str(root/"fonts"/"NotoSansSC.ttf"),
         r"C:\Windows\Fonts\meiryob.ttc",
         r"C:\Windows\Fonts\msgothic.ttc",
@@ -669,23 +687,32 @@ def font_for(size, bold=False):
     for fp in (heavy if bold else regular):
         if os.path.exists(fp):
             for idx in (0,1,2):
-                try:return ImageFont.truetype(fp,size=size,index=idx)
-                except Exception:pass
-            try:return ImageFont.truetype(fp,size=size)
-            except Exception:pass
-    return ImageFont.load_default()
+                try:
+                    font=ImageFont.truetype(fp,size=size,index=idx)
+                except OSError:
+                    continue
+                if Path(fp).name == "NotoSansSC.ttf":
+                    # 随包可变字体默认字重为 100 (Thin)。
+                    try:
+                        axes=font.get_variation_axes()
+                        if len(axes)==1 and axes[0]["name"]==b"Weight":
+                            font.set_variation_by_axes([700 if bold else 500])
+                    except (AttributeError, OSError, ValueError):
+                        pass
+                return font
+    raise RuntimeError("找不到中文字体，请检查 NotoSansSC.ttf 或系统中文字体")
 
-def style_font(img, box, size, force_bold=False):
+def _use_bold(img, box):
     try:
         x1,y1,x2,y2=map(int,box)
         crop=np.array(img.crop((max(0,x1),max(0,y1),min(img.width,x2),min(img.height,y2))).convert('L'))
         if crop.size:
             p25=float(np.percentile(crop,25)); p65=float(np.percentile(crop,65))
             ink=float(np.mean(crop < min(165,p65-12 if p65>30 else 145)))
-            force_bold=force_bold or ink>0.115 or p25<70
+            return ink>0.115 or p25<70
     except Exception:
         pass
-    return font_for(size,bold=force_bold)
+    return False
 
 def enhance_final_image(img):
     img=ImageEnhance.Contrast(img).enhance(1.10)
@@ -774,54 +801,6 @@ def _erase_text_boxes(img, boxes, mode='bubble'):
     img.paste(fixed,(x1,y1))
 
 
-def _fit_vertical_font(draw,text,bw,bh,is_bottom=False):
-    """根据一个连续竖排栏的真实可用高度自动缩字。"""
-    n=max(1,len(text))
-    upper=_fs(max(10 if is_bottom else 13, min(30, int(max(10,bw)*.78))))
-    lower=_fs(9 if is_bottom else 13)
-    by_h=int(max(1,(bh-8)/n-2))
-    return max(lower,min(upper,_fs(by_h)))
-
-
-def _split_vertical_text(text, capacity):
-    text=re.sub(r"\s+","",str(text or "")).strip()
-    if not text:return []
-    return [text[i:i+capacity] for i in range(0,len(text),max(1,capacity))]
-
-
-def _draw_vertical_region(img,box,text):
-    """底部正文专用：一个原文栏对应一个中文栏，绝不跨到相邻栏。"""
-    x1,y1,x2,y2=map(int,box)
-    bw,bh=x2-x1,y2-y1
-    mask=_text_ink_mask(img,box)
-    if np.count_nonzero(mask)>2:
-        crop=img.crop((x1,y1,x2,y2)).convert("RGB")
-        fixed,_=_safe_ai_inpaint(crop,mask)
-        img.paste(fixed,(x1,y1))
-    clean=re.sub(r"\s+","",str(text or "")).strip()
-    if not clean:return
-    d=ImageDraw.Draw(img)
-    # 先估算能放多少字符；超长时缩小，但仍保持一栏一栏。
-    size=_fs(max(9,min(28,int(max(9,bw*.76)))))
-    while size>9:
-        lh=max(size+1,int(size*1.10))
-        cap=max(1,(bh-10)//lh)
-        if len(clean)<=cap:break
-        size-=1
-    f=style_font(img,box,size); lh=max(size+1,int(size*1.10)); cap=max(1,(bh-10)//lh)
-    cols=_split_vertical_text(clean,cap)
-    max_cols=max(1,(bw-3)//max(1,size+2))
-    cols=cols[:max_cols]
-    # 右起向左排，模拟日文竖排阅读栏；通常只需要一栏。
-    fill,stroke,sw=_text_style_params(img,box,size)
-    for ci,col in enumerate(cols):
-        cx=x2-(ci+1)*size-2
-        cy=y1+5
-        for ch in col:
-            _draw_styled_text(d,(cx,cy),ch,font=f,fill=fill,stroke=stroke,stroke_width=sw)
-            cy+=lh
-
-
 def _wrap_horizontal_cn(draw,text,font,max_width):
     text=str(text or '').strip()
     if not text:return []
@@ -854,150 +833,113 @@ def _text_style_params(img, box, size):
         fill=(255,255,255); stroke=(8,8,8)
     else:
         fill=(8,8,8); stroke=(255,255,255)
-    stroke_width=5 if size>=22 else (4 if size>=14 else 3)
-    return fill,stroke,stroke_width
+    return fill,stroke,_stroke_width(size)
 
 def _draw_styled_text(draw, xy, text, font, fill, stroke, stroke_width):
     draw.text(xy, text, font=font, fill=fill, stroke_width=stroke_width, stroke_fill=stroke)
 
-def _draw_body_paragraph(img,item,text):
-    """正文面板：只擦 member_boxes 的文字，然后在成员框联合区域内自适应横排。"""
-    box=item.get('box') or [0,0,img.width,img.height]
-    members=item.get('member_boxes') or [box]
-    _erase_text_boxes(img,members,mode='panel')
-    raw=str(text or '').replace('\r','').strip()
-    if not raw:return
-    paras=[]
-    for p in re.split(r'\n\s*\n+',raw):
-        q=re.sub(r'[ \t\f\v]+',' ',p).strip()
-        if q:paras.append(q)
-    x1,y1,x2,y2=map(int,box); bw=x2-x1; bh=y2-y1
-    d=ImageDraw.Draw(img)
-    pad=max(12,int(min(bw,bh)*0.035)); usable_w=max(80,bw-pad*2); usable_h=max(60,bh-pad*2)
-    chosen=None
-    for size in range(_fs(max(12,min(32,int(bw*0.036)))),_fs(9)-1,-1):
-        f=style_font(img,box,size); lh=max(size+5,int(size*1.38)); groups=[]; total=0
-        for para in paras:
-            lines=_wrap_horizontal_cn(d,para,f,usable_w)
-            if lines:
-                groups.append(lines); total+=len(lines)*lh
-        if len(groups)>1: total+=int(lh*0.6)*(len(groups)-1)
-        if total<=usable_h:
-            chosen=(f,groups,lh,total); break
-    if chosen is None:
-        size=_fs(10); f=style_font(img,box,size); lh=max(15,int(size*1.38)); groups=[_wrap_horizontal_cn(d,p,f,usable_w) for p in paras]; total=sum(len(g)*lh for g in groups); chosen=(f,groups,lh,total)
-    f,groups,lh,total=chosen
-    y=y1+(bh-total)//2
-    for gi,lines in enumerate(groups):
-        for line in lines:
-            if y+lh>y2-pad: return
-            fill,stroke,sw=_text_style_params(img,(x1+pad,y,x2-pad,min(y+lh,y2-pad)),f.size)
-            _draw_styled_text(d,(x1+pad,y),line,f,fill,stroke,sw); y+=lh
-        if gi<len(groups)-1: y+=int(lh*0.6)
+def _stroke_width(size):
+    return max(1, min(5, round(size * 0.075)))
 
 
-def draw_chinese(img,box,text,region_type="bubble"):
-    if not isinstance(box,(tuple,list)) or len(box)!=4:
-        raise ValueError(f"OCR框坐标异常: {box!r}")
-    x1,y1,x2,y2=map(int,box)
-    x1=max(0,min(img.width-1,x1)); y1=max(0,min(img.height-1,y1))
-    x2=max(x1+1,min(img.width,x2)); y2=max(y1+1,min(img.height,y2))
-    if region_type=="body_para":
-        _draw_body_paragraph(img,{"box":[x1,y1,x2,y2],"member_boxes":None},text); return
-    if region_type=="body":
-        _draw_vertical_region(img,(x1,y1,x2,y2),text); return
-    bw,bh=x2-x1,y2-y1
-    is_bottom=(y1>=detect_bottom_panel_top(img)-12)
-    mask=_text_ink_mask(img,(x1,y1,x2,y2))
-    if np.count_nonzero(mask)>2:
-        crop=img.crop((x1,y1,x2,y2)).convert("RGB")
-        fixed,_=_safe_ai_inpaint(crop,mask)
-        img.paste(fixed,(x1,y1))
-    d=ImageDraw.Draw(img);clean_text=re.sub(r"\s+","",str(text or "")).strip()
-    if not clean_text:return
-    vertical=bh>bw*1.25
+def _layout_lines(draw, text, font, width, height, vertical, paragraph):
+    """返回相对绘制位置，所有测量均包含描边和字体偏移。"""
+    sw = _stroke_width(font.size)
+    gap = max(1, font.size // 12)
     if vertical:
-        size=min(_fs(34),max(_fit_vertical_font(d,clean_text,bw,bh,is_bottom=is_bottom), _fs(12 if not is_bottom else 11)));f=style_font(img,(x1,y1,x2,y2),size)
-        lh=max(size+1,int(size*1.08));maxn=max(1,(bh-8)//lh);cols=math.ceil(len(clean_text)/maxn);max_cols=max(1,(bw-4)//max(1,size+2))
-        if cols>max_cols:
-            size=max(_fs(9),min(size,int(((bh-8)*max_cols/max(1,len(clean_text)))-1)));f=style_font(img,(x1,y1,x2,y2),size);lh=max(size+1,int(size*1.08));maxn=max(1,(bh-8)//lh);cols=math.ceil(len(clean_text)/maxn)
-        for ci in range(min(cols,max_cols)):
-            col_text=clean_text[ci*maxn:min(len(clean_text),(ci+1)*maxn)];cx=x2-(ci+1)*size-2
-            if cx<x1:break
-            cy=y1+4
-            fill,stroke,sw=_text_style_params(img,(x1,y1,x2,y2),size)
-            for ch in col_text:
-                _draw_styled_text(d,(cx,cy),ch,f,fill,stroke,sw);cy+=lh
-    else:
-        size=_fs(max(13,min(38,int(min(max(13,bw*.20),max(13,bh*.33))))));f=style_font(img,(x1,y1,x2,y2),size);lines=[];cur=""
-        for ch in clean_text:
-            if d.textbbox((0,0),cur+ch,font=f)[2]<=bw-10:cur+=ch
-            else:
-                if cur:lines.append(cur)
-                cur=ch
-        if cur:lines.append(cur)
-        lh=size+4;y=y1+4
-        fill,stroke,sw=_text_style_params(img,(x1,y1,x2,y2),size)
-        for line in lines[:max(1,(bh-8)//lh)]:
-            _draw_styled_text(d,(x1+5,y),line,f,fill,stroke,sw);y+=lh
+        chars = re.sub(r"\s+", "", text)
+        # 以统一基线排字，避免标点导致整列左右跳动。
+        bounds = [font.getbbox(ch, stroke_width=sw) for ch in set(chars + "国")]
+        left = min(b[0] for b in bounds)
+        top = min(b[1] for b in bounds)
+        cw = max(b[2] for b in bounds) - left + gap
+        ch = max(b[3] for b in bounds) - top + gap
+        capacity = (height + gap) // ch
+        if not capacity or not chars:
+            return None
+        cols = math.ceil(len(chars) / capacity)
+        if cols * cw - gap > width:
+            return None
+        rows = math.ceil(len(chars) / cols)
+        x = (width + cols * cw - gap) // 2 - (cw - gap) - left
+        y = (height - rows * ch + gap) // 2 - top
+        return [(x - (i // rows) * cw, y + (i % rows) * ch, c)
+                for i, c in enumerate(chars)]
+
+    lines = []
+    cursor = 0
+    for para in re.split(r"\n\s*\n+", text):
+        if lines:
+            cursor += font.size // 2
+        for line in _wrap_horizontal_cn(draw, para, font, width - 2 * sw):
+            l, t, r, b = font.getbbox(line, stroke_width=sw)
+            if r - l > width or cursor + b - t > height:
+                return None
+            x = 0 if paragraph else (width - (r - l)) // 2
+            lines.append((x - l, cursor - t, line))
+            cursor += b - t + gap
+    offset = (height - cursor + gap) // 2
+    return [(x, y + offset, line) for x, y, line in lines] or None
 
 
-
-def _draw_bubble_group(img,item,text):
-    members=item.get('member_boxes') or [item.get('box')]
-    members=[b for b in members if isinstance(b,(list,tuple)) and len(b)==4]
-    if not members:return
-    _erase_text_boxes(img,members,mode='bubble')
-    x1,y1,x2,y2=map(int,item['box']); bw=x2-x1; bh=y2-y1
-    clean=re.sub(r'\s+',' ',str(text or '')).strip()
-    if not clean:return
-    d=ImageDraw.Draw(img)
-    pad=max(10,int(min(bw,bh)*0.10)); uw=max(20,bw-2*pad); uh=max(20,bh-2*pad)
-    vertical=bh>=bw*1.18
-    if vertical:
-        chosen=None
-        upper=_fs(max(16,min(48,int(max(16,bw*0.46)))))
-        for size in range(upper,_fs(9)-1,-1):
-            f=style_font(img,item.get("box") or box,size); lh=max(size+2,int(size*1.08)); cap=max(1,uh//lh)
-            cols=math.ceil(len(clean)/cap); total_w=cols*(size+5)
-            if total_w<=uw:
-                chosen=(f,lh,cap,cols,size); break
-        if chosen is None:
-            size=_fs(10); f=style_font(img,item.get("box") or box,size); lh=max(12,int(size*1.12)); cap=max(1,uh//lh); cols=math.ceil(len(clean)/cap); chosen=(f,lh,cap,cols,size)
-        f,lh,cap,cols,size=chosen
-        total_w=min(uw,cols*(size+5));
-        start_x=x1+(bw-total_w)//2
-        for ci in range(cols):
-            part=clean[ci*cap:(ci+1)*cap]
-            cx=start_x+total_w-(ci+1)*(size+5)+1
-            cy=y1+(bh-min(uh,cap*lh))//2
-            fill,stroke,sw=_text_style_params(img,(x1,y1,x2,y2),size)
-            for ch in part:
-                _draw_styled_text(d,(cx,cy),ch,font=f,fill=fill,stroke=stroke,stroke_width=sw); cy+=lh
-    else:
-        chosen=None
-        upper=_fs(max(16,min(48,int(max(16,bh*0.48)))))
-        for size in range(upper,_fs(9)-1,-1):
-            f=style_font(img,(x1,y1,x2,y2),size); lines=_wrap_horizontal_cn(d,clean,f,uw); lh=max(size+4,int(size*1.28))
-            if len(lines)*lh<=uh:
-                chosen=(f,lines,lh,size); break
-        if chosen is None:
-            f=style_font(img,(x1,y1,x2,y2),_fs(10)); lines=_wrap_horizontal_cn(d,clean,f,uw); lh=max(14,int(_fs(10)*1.28)); chosen=(f,lines,lh,_fs(10))
-        f,lines,lh,size=chosen
-        total_h=len(lines)*lh; y=y1+(bh-total_h)//2
-        for line in lines:
-            bb=d.textbbox((0,0),line,font=f); tw=bb[2]-bb[0]
-            fill,stroke,sw=_text_style_params(img,(x1,y1,x2,y2),size)
-            _draw_styled_text(d,(x1+(bw-tw)//2,y),line,f,fill,stroke,sw); y+=lh
+def draw_item_chinese(img, item, text):
+    """先完整排版，确认可读且不越界再擦字。空间不足时保留原文。"""
+    box = clip_box(item["box"], *img.size)
+    text = str(text or "").strip()
+    if not box or not text:
+        return False
+    x1, y1, x2, y2 = box
+    w, h = x2 - x1, y2 - y1
+    paragraph = item.get("type") == "body_para"
+    vertical = not paragraph and (item.get("type") == "body" or h >= w * 1.18)
+    if not paragraph:
+        text = re.sub(r"\s+", " ", text)
+    pad = max(1, round(min(w, h) * (0.035 if paragraph else 0.06)))
+    draw = ImageDraw.Draw(img)
+    bold = _use_bold(img, box)
+    low, high = 10, min(_fs(32 if paragraph else 48), w, h)
+    best = None
+    while low <= high:
+        size = (low + high) // 2
+        font = font_for(size, bold)
+        layout = _layout_lines(draw, text, font, w-2*pad, h-2*pad, vertical, paragraph)
+        if layout:
+            best = font, layout
+            low = size + 1
+        else:
+            high = size - 1
+    if best is None:
+        return False
+    font, layout = best
+    # 框移动或缩放后，旧成员框可能超出新边界。仅在当前框内修复和绘制。
+    region = img.crop(box)
+    members = item.get("member_boxes") or [box]
+    local = [(a-x1, b-y1, c-x1, d-y1) for a,b,c,d in members]
+    _erase_text_boxes(region, normalize_boxes(local, w, h), mode="panel" if paragraph else "bubble")
+    draw = ImageDraw.Draw(region)
+    style = _text_style_params(region, (0, 0, w, h), font.size)
+    for x, y, line in layout:
+        _draw_styled_text(draw, (x+pad, y+pad), line, font, *style)
+    img.paste(region, (x1, y1))
+    return True
 
 
-def draw_item_chinese(img,item,text):
-    rtype=item.get('type','bubble')
-    if rtype=='body_para':
-        _draw_body_paragraph(img,item,text); return
-    if rtype=='bubble_group':
-        _draw_bubble_group(img,item,text); return
-    draw_chinese(img,item['box'],text,rtype)
+def draw_chinese(img, box, text, region_type="bubble"):
+    return draw_item_chinese(img, {"box":box, "type":region_type}, text)
+
+
+def _render_translations(img, items, translations, failures):
+    drawn = set()
+    for item in items:
+        key = item["id"]
+        if key not in translations:
+            continue
+        if draw_item_chinese(img, item, translations[key]):
+            drawn.add(key)
+        else:
+            failures.append({"kind":"layout_overflow", "ids":[key],
+                             "message":"译文放不下，已保留原文。请扩大文字框。"})
+    return drawn
 
 
 def region_type_for(img,item):
@@ -1289,6 +1231,9 @@ def _split_body_para_item(item, max_chars=260, max_members=3):
 def build_translation_units(items):
     units=[]
     for item in items:
+        source=str(item.get("text") or "").strip()
+        if not source or source.startswith("[OCR失败"):
+            continue
         if item.get('type')=='body_para':
             parts=_split_body_para_item(item)
             if not parts:continue
@@ -1331,16 +1276,19 @@ def _translate_unit_batch(endpoint,key,model,units,timeout,maxout):
     prompt=(
         "你是专业日漫汉化编辑。下面是同一页漫画中一个小批次的日文文本。请结合这些条目的上下文翻译，保持语气自然、简洁。"
         "body_para_segment 属于同一个长正文，可能只是长段落的一部分；不要擅自扩写，不要解释。"
-        "严格返回 JSON 数组：[{{\"id\":\"输入id\",\"type\":\"输入type\",\"zh\":\"中文\"}}]。必须覆盖所有输入 id。"
+        "严格返回 JSON 数组：[{\"id\":\"输入id\",\"type\":\"输入type\",\"zh\":\"中文\"}]。必须覆盖所有输入 id。"
         "不要把安全提示、拒绝理由、政策说明当成中文翻译返回。\n"
         + json.dumps(payload,ensure_ascii=False)
     )
     content,u=call_chat(endpoint,key,model,prompt,timeout,maxout)
     data=safe_json_array(content); out={}
+    # 云端可能用字符串回传数字编号，保留调用方的原始键类型。
+    ids={str(unit["id"]):unit["id"] for unit in units}
     for row in data:
-        if not isinstance(row,dict): continue
-        zid=str(row.get("id","")); zh=str(row.get("zh","")).strip()
-        if zid and zh and not _looks_like_refusal(zh): out[zid]=zh
+        if not isinstance(row,dict) or not isinstance(row.get("zh"),str): continue
+        zid=str(row.get("id","")); zh=row["zh"].strip()
+        if zid in ids and zh and not _looks_like_refusal(zh):
+            out[ids[zid]]=zh
     return out,u
 
 def chunked_translate(endpoint,key,model,items,timeout,maxout,batch_size=4):
@@ -1350,7 +1298,8 @@ def chunked_translate(endpoint,key,model,items,timeout,maxout,batch_size=4):
         batch_size=1
     trans_by_orig={}
     usage={'prompt_tokens':0,'completion_tokens':0,'total_tokens':0}
-    failures=[]
+    failures=[{"kind":"ocr_error","ids":[item["id"]]} for item in items
+              if str(item.get("text") or "").strip().startswith("[OCR失败")]
     for i in range(0,len(units),max(1,int(batch_size))):
         batch=units[i:i+max(1,int(batch_size))]
         try:
@@ -1398,7 +1347,17 @@ def inpaint_status():
     return jsonify(ok=True, ready=ai_inpaint_ready(), model="AnimeMangaInpainting-LaMa", message=("本地 AI 擦字模型已就绪" if ai_inpaint_ready() else "请先运行 download_manga_inpaint_model.bat"))
 
 @APP.get("/")
-def index():return render_template('index.html')
+def index():
+    return send_file("index.html")
+
+# 发布包中的前端文件和 app.py 同级，只公开这两个资源。
+@APP.get("/static/app.css")
+def stylesheet():
+    return send_file("app.css")
+
+@APP.get("/static/app.js")
+def javascript():
+    return send_file("app.js")
 
 @APP.get("/api/ocr_status")
 def api_ocr_status():
@@ -1462,16 +1421,14 @@ def api_translate_single():
         paragraph_count=sum(1 for x in valid if x.get("type")=="body_para")
         trans,u,failures=chunked_translate(endpoint,key,model,valid,timeout,maxout,batch_size=batch)
         # 只有确认拿到有效中文翻译后，才执行擦字+绘制；失败区域完全保留原图。
-        for x in valid:
-            if x["id"] in trans and trans[x["id"]].strip():
-                draw_item_chinese(img,x,trans[x["id"]])
+        drawn=_render_translations(img,valid,trans,failures)
         buf=io.BytesIO();img.save(buf,format="JPEG",quality=94)
         token=f"single_{int(time.time()*1000)}"; (WORK/(token+".jpg")).write_bytes(buf.getvalue())
         (WORK/(token+"_result.json")).write_text(json.dumps({"ocr":valid,"translated":trans,"usage":u,"failures":failures,"mode":"v11_chunked_translation_safe_draw"},ensure_ascii=False,indent=2),encoding="utf-8")
         rejected=sum(1 for f in failures if f.get('kind')=='content_rejected')
         warning=("部分请求失败，相关区域已保留原文。" if failures else "")
         first_error=(failures[0] if failures else None)
-        return jsonify(ok=True,count=logical_count,raw_count=raw_count,paragraph_count=paragraph_count,translated=len(trans),failed=len(failures),rejected=rejected,usage=u,image_url="/api/single_image/"+token,result_url="/api/single_result/"+token,warning=warning,first_error=first_error)
+        return jsonify(ok=True,count=logical_count,raw_count=raw_count,paragraph_count=paragraph_count,translated=len(drawn),failed=len(failures),rejected=rejected,usage=u,image_url="/api/single_image/"+token,result_url="/api/single_result/"+token,warning=warning,first_error=first_error)
     except Exception as e:
         traceback.print_exc(); return jsonify(ok=False,error=str(e),traceback=traceback.format_exc()),500
 
@@ -1495,6 +1452,8 @@ def _encode_output_image(img,name):
     if ext in {'.jpg','.jpeg'}: img.save(bio,format='JPEG',quality=96,optimize=True,subsampling=0)
     elif ext=='.png': img.save(bio,format='PNG',optimize=True)
     elif ext=='.webp': img.save(bio,format='WEBP',quality=97,method=6)
+    elif ext=='.bmp': img.save(bio,format='BMP')
+    elif ext in {'.tif','.tiff'}: img.save(bio,format='TIFF',compression='tiff_deflate')
     else: img.save(bio,format='PNG',optimize=True)
     return bio.getvalue()
 
@@ -1509,6 +1468,8 @@ def _write_task_preview(task_id,img):
 def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,locked_pages=None):
     task_dir=WORK/f'task_{task_id}'; pages_dir=task_dir/'pages'; started=time.time(); failures=[]
     usage_total={'prompt_tokens':0,'completion_tokens':0,'total_tokens':0}
+    report_pages=[]
+    failed_pages=0
     src_name=archive_path or ''
     out_ext='.cbz' if str(src_name).lower().endswith('.cbz') else '.zip'; out_path=WORK/f'translated_{task_id}{out_ext}'
     try:
@@ -1526,7 +1487,7 @@ def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,
         with zipfile.ZipFile(out_path,'w',zipfile.ZIP_DEFLATED) as zo:
             for page_no,page in enumerate(pages,1):
                 name=page['name']; t0=time.time(); raw_bytes=Path(page['path']).read_bytes()
-                _task_update(task_id,current=page_no,current_name=name,current_status='OCR' if not page.get('boxes') else '锁定框',completed=page_no-1,message=f'第 {page_no}/{total}：{"使用人工锁定框" if page.get("boxes") is not None else "OCR 识别"}…')
+                _task_update(task_id,current=page_no,current_name=name,current_status='OCR' if page.get('boxes') is None else '锁定框',completed=page_no-1,message=f'第 {page_no}/{total}：{"使用人工锁定框" if page.get("boxes") is not None else "OCR 识别"}…')
                 try:
                     img=Image.open(io.BytesIO(raw_bytes)).convert('RGB')
                     if page.get('boxes') is not None:
@@ -1539,22 +1500,44 @@ def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,
                         valid=build_translation_layout(img,valid)
                     _task_update(task_id,current_status='AI翻译',regions=len(valid),ocr=len(items),message=f'第 {page_no}/{total}：翻译 {len(valid)} 个区域…')
                     trans,u,local_failures=chunked_translate(endpoint,key,model,valid,timeout,maxout,batch_size=batch) if valid else ({},{},[])
-                    for x in valid:
-                        if x['id'] in trans and trans[x['id']].strip(): draw_item_chinese(img,x,trans[x['id']])
-                    _task_update(task_id,current_status='AI擦字+排版',translated=len(trans),message=f'第 {page_no}/{total}：本地 AI 擦字、原文风格字体与对比度增强…')
-                    img=enhance_final_image(img)
-                    zo.writestr(name,_encode_output_image(img,name))
-                    _write_task_preview(task_id,img)
+                    _task_update(task_id,current_status='AI擦字+排版',message=f'第 {page_no}/{total}：擦字与排版…')
+                    drawn=_render_translations(img,valid,trans,local_failures)
+                    if drawn and not local_failures:
+                        img=enhance_final_image(img)
+                    output=_encode_output_image(img,name) if drawn else raw_bytes
+                    regions=[{"id":x["id"],"box":x["box"],"source":x.get("text",""),
+                              "translation":trans.get(x["id"]),"drawn":x["id"] in drawn}
+                             for x in valid]
                     for k in usage_total: usage_total[k]+=int(u.get(k,0) or 0)
-                    for fe in local_failures: failures.append({'page':page_no,'name':name,**fe})
-                    _task_update(task_id,current_status='完成',completed=page_no,failed=sum(1 for f in failures if f.get('kind') in {'batch_error','content_rejected','missing_translation','page_error'}),translated=len(trans),message=f'第 {page_no}/{total} 张完成：{name}，翻译 {len(trans)}/{len(valid)}，耗时 {time.time()-t0:.1f}s')
+                    status='部分失败' if local_failures else '完成'
+                    message=f'第 {page_no}/{total} 张{status}：{name}，已绘制 {len(drawn)}/{len(valid)}，耗时 {time.time()-t0:.1f}s'
                 except Exception as e:
-                    traceback.print_exc(); failures.append({'page':page_no,'name':name,'kind':'page_error','message':str(e)}); zo.writestr(name,raw_bytes)
-                    try: _write_task_preview(task_id,Image.open(io.BytesIO(raw_bytes)).convert('RGB'))
-                    except Exception: pass
-                    _task_update(task_id,current_status='失败（原图保留）',completed=page_no,failed=sum(1 for f in failures if f.get('kind')=='page_error'),message=f'第 {page_no}/{total} 张失败，已保留原图：{name}')
-        (task_dir/'result.json').write_text(json.dumps({'task_id':task_id,'total':total,'failures':failures,'usage':usage_total},ensure_ascii=False,indent=2),encoding='utf-8')
-        _task_update(task_id,status='done',current_status='完成',message=f'全部完成：{total} 张；失败/部分失败 {len(failures)}；总耗时 {time.time()-started:.1f}s',usage=usage_total,download=f'/api/task_download/{task_id}')
+                    traceback.print_exc()
+                    local_failures=[{'kind':'page_error','message':str(e)}]
+                    output, regions, drawn=raw_bytes, [], set()
+                    status='失败（原图保留）'
+                    message=f'第 {page_no}/{total} 张失败，已保留原图：{name}'
+                # 每页只写一次。预览失败时仍保留已经生成的结果。
+                zo.writestr(name,output)
+                try:
+                    preview=img if drawn else Image.open(io.BytesIO(raw_bytes)).convert('RGB')
+                    _write_task_preview(task_id,preview)
+                except Exception:
+                    APP.logger.warning("第 %s 页预览不可用",page_no)
+                if local_failures:
+                    failed_pages+=1
+                failures.extend({'page':page_no,'name':name,**fe} for fe in local_failures)
+                report_pages.append({"page":page_no,"name":name,"regions":regions})
+                _task_update(task_id,current_status=status,completed=page_no,failed=failed_pages,
+                             translated=len(drawn),message=message,completed_name=name)
+        # 报告只包含校对字段，不导出服务商响应正文、密钥或本地错误路径。
+        issues=[{k:f[k] for k in ("page","name","kind","ids") if k in f} for f in failures]
+        report={'task_id':task_id,'total':total,'failed_pages':failed_pages,
+                'failures':issues,'usage':usage_total,'pages':report_pages}
+        (task_dir/'result.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+        _task_update(task_id,status='done',current_status='完成',failed=failed_pages,
+                     message=f'全部完成：{total} 张；失败/部分失败 {failed_pages} 页；总耗时 {time.time()-started:.1f}s',
+                     usage=usage_total,download=f'/api/task_download/{task_id}',report=f'/api/task_report/{task_id}')
     except Exception as e:
         traceback.print_exc(); _task_update(task_id,status='error',current_status='错误',error=str(e),message=str(e))
     finally:
@@ -1590,6 +1573,15 @@ def api_batch_status(task_id):
 def api_task_preview(task_id):
     p=WORK/f'task_{task_id}'/'current_preview.jpg'
     return send_file(p,mimetype='image/jpeg') if p.exists() else ('not found',404)
+
+@APP.get('/api/task_report/<task_id>')
+def api_task_report(task_id):
+    if not re.fullmatch(r"[0-9a-f]{12}", task_id):
+        return "not found",404
+    path=WORK/f"task_{task_id}"/"result.json"
+    if not path.is_file():
+        return "not found",404
+    return send_file(path,as_attachment=True,download_name=f"review_{task_id}.json")
 
 @APP.get('/api/task_download/<task_id>')
 def api_task_download(task_id):
@@ -1739,7 +1731,7 @@ def api_review_recognize(sid,idx):
 def api_review_translate(sid):
     st=_review_get(sid)
     try:
-        if not st: raise RuntimeError('请先完成 OCR 框选')
+        if not st or st.get('status')!='review': raise RuntimeError('请先完成 OCR 框选')
         endpoint=request.form.get('endpoint','').strip(); key=request.form.get('key','').strip(); model=request.form.get('model','hy-mt2-7b').strip()
         batch=int(request.form.get('batch',4)); maxout=int(request.form.get('maxout',1600)); timeout=int(request.form.get('timeout',180))
         if not _is_ollama_endpoint(endpoint) and not key: raise RuntimeError('请填写 API Key')

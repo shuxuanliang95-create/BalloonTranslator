@@ -23,7 +23,7 @@
       <div><label>Max output tokens</label><input id="maxout" type="number" value="1600" min="400" max="6000"></div>
       <div><label>Timeout (seconds)</label><input id="timeout" type="number" value="180" min="20" max="900"></div>
     </div>
-    <div class="hint" style="margin-top:8px">中文优先微软雅黑 / 黑体 / 随包 Noto Sans SC，避免缺字变成口口。字号约提高 18%，描边加粗，成图对比略加强。</div>
+    <div class="hint" style="margin-top:8px">中文优先微软雅黑 / 黑体 / 随包 Noto Sans SC，避免缺字变成口口。字号和描边会随文字框调整。译文放不下时保留原文，可在校对报告中查看译文。</div>
     <div class="grid">
       <div><button onclick="saveCfg()">保存配置</button></div>
       <div><button onclick="testOllama()" class="sec">测试 Ollama</button></div>
@@ -82,9 +82,10 @@
         <div class="stats">
           <div class="stat">总页数<b id="statTotal">0</b></div>
           <div class="stat">已完成<b id="statDone">0</b></div>
-          <div class="stat">失败/部分失败<b id="statFail">0</b></div>
+          <div class="stat">失败/部分失败页<b id="statFail">0</b></div>
         </div>
         <a id="download" style="display:none;margin-top:10px" target="_blank">下载完成的 ZIP / CBZ</a>
+        <a id="report" style="display:none;margin:10px 0 0 12px" download>下载校对报告（JSON）</a>
       </div>
       <div class="preview-side">
         <div style="font-weight:700;margin-bottom:6px">当前处理图片预览</div>

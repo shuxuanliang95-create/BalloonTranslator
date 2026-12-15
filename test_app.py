@@ -1,0 +1,138 @@
+"""无需模型、网络或漫画素材的回归测试。"""
+import io
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from PIL import Image, ImageChops, ImageDraw
+
+import app
+
+
+class TranslationTests(unittest.TestCase):
+    def test_cloud_ids_and_punctuation(self):
+        items = [{"id": 1, "text": "一"}, {"id": 2, "text": "二"}]
+        response = '完成\n```json\n[{"id":"2","zh":"他说“你好”"},{"id":1,"zh":"一"}]\n```'
+        with patch.object(app, "call_chat", return_value=(response, {"total_tokens": 10})):
+            result, usage, failures = app.chunked_translate("https://example.org/v1", "", "", items, 1, 50)
+        self.assertEqual(result, {1: "一", 2: "他说“你好”"})
+        self.assertEqual(usage["total_tokens"], 10)
+        self.assertFalse(failures)
+
+    def test_missing_part_and_invalid_translation_are_not_drawn(self):
+        items = [{"id": 1, "type": "body_para", "text": "a\nb\nc\nd"}, {"id": 2, "text": "二"}]
+        response = '[{"id":"1_1","zh":"第一段"},{"id":2,"zh":null}]'
+        with patch.object(app, "call_chat", return_value=(response, {})):
+            result, _, failures = app.chunked_translate("https://example.org", "", "", items, 1, 50)
+        self.assertEqual(result, {})
+        self.assertEqual(failures[0]["ids"], ["1_2", 2])
+
+    def test_skip_blank_and_failed_ocr(self):
+        items = [{"id": 1, "text": " "}, {"id": 2, "text": "[OCR失败: error]"}]
+        with patch.object(app, "call_chat") as chat:
+            result, _, failures = app.chunked_translate("http://localhost:11434/api/chat", "", "", items, 1, 20)
+        chat.assert_not_called()
+        self.assertEqual(result, {})
+        self.assertEqual(failures[0]["kind"], "ocr_error")
+
+    def test_truncated_ollama_output(self):
+        response = Mock(status_code=200)
+        response.json.return_value = {"message": {"content": "不完整"}, "done_reason": "length"}
+        with patch.object(app.requests, "post", return_value=response):
+            with self.assertRaisesRegex(ValueError, "截断"):
+                app.call_chat("http://localhost:11434/api/chat", "", "", "日本語", 5, 30)
+
+
+class RenderingTests(unittest.TestCase):
+    def test_horizontal_vertical_paragraph_and_dark_background(self):
+        for box, kind, bg, text in [
+            ((10, 20, 160, 80), "bubble", "white", "你好！"),
+            ((20, 20, 75, 180), "bubble_group", "black", "这是一个测试。"),
+            ((10, 10, 260, 190), "body_para", "white", "这是一段较长的正文。"*4+"\n\n下一段。"),
+        ]:
+            with self.subTest(box=box):
+                im = Image.new("RGB", (300, 220), bg)
+                before = im.copy()
+                with patch.object(app, "ai_inpaint", side_effect=RuntimeError):
+                    self.assertTrue(app.draw_chinese(im, box, text, kind))
+                x1, y1, x2, y2 = ImageChops.difference(before, im).getbbox()
+                self.assertTrue(box[0] <= x1 < x2 <= box[2])
+                self.assertTrue(box[1] <= y1 < y2 <= box[3])
+
+    def test_no_clipping_or_erasing_when_text_wont_fit(self):
+        for box, kind in [((60,70,160,130), "bubble_group"), ((80,50,130,160), "bubble_group"),
+                          ((20,30,100,80), "body_para")]:
+            im = Image.new("RGB", (240, 240), "white")
+            ImageDraw.Draw(im).rectangle(box, outline="black")
+            before = im.tobytes()
+            with patch.object(app, "_erase_text_boxes") as erase:
+                self.assertFalse(app.draw_chinese(im, box, "这是中文翻译排版测试示例"*6, kind))
+                erase.assert_not_called()
+            self.assertEqual(before, im.tobytes())
+
+    def test_file_formats(self):
+        for ext, expected in [("bmp", "BMP"), ("tif", "TIFF"), ("png", "PNG"), ("jpg", "JPEG")]:
+            encoded = app._encode_output_image(Image.new("RGB", (10,10)), "1."+ext)
+            with Image.open(io.BytesIO(encoded)) as im:
+                self.assertEqual(im.format, expected)
+
+
+class AppTests(unittest.TestCase):
+    def setUp(self):
+        self.client = app.APP.test_client()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(patch.object(app, "WORK", Path(tmp.name)))
+        self.enterContext(patch.dict(app.TASKS, {}, clear=True))
+        self.enterContext(patch.dict(app.REVIEWS, {}, clear=True))
+
+    def test_assets(self):
+        for path in ("/", "/static/app.css", "/static/app.js"):
+            with self.client.get(path) as response:
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(response.data)
+        self.assertEqual(self.client.get("/static/app.py").status_code, 404)
+
+    def test_review_to_download(self):
+        # 同步运行后台入口，模拟两页及同一页的两处异常。
+        archive = io.BytesIO()
+        raw = app._encode_output_image(Image.new("RGB", (260, 260), "#eeeeee"), "test.png")
+        with zipfile.ZipFile(archive, "w") as book:
+            for name in ("10.png", "2.png"):
+                book.writestr(name, raw)
+        archive.seek(0)
+        with patch.object(app.threading, "Thread"):
+            sid = self.client.post("/api/review_start", data={"file": (archive,"book.zip")}).json["session_id"]
+        self.assertEqual(self.client.post("/api/review_translate/"+sid).status_code, 400)
+        boxes = [{"id":1, "box":[60,70,160,130], "text":"一"},
+                 {"id":2, "box":[5,5,15,25], "text":"二"}]
+        with patch.object(app, "run_ocr", side_effect=[boxes, boxes[:1]]):
+            app.run_review_ocr(sid)
+        page = self.client.get(f"/api/review_page/{sid}/0").json
+        self.assertEqual(page["name"], "2.png")
+        page["boxes"][0]["text"] = "校正"
+        self.assertTrue(self.client.post(f"/api/review_save/{sid}/0", json=page).json["ok"])
+        with patch.object(app.threading, "Thread") as thread:
+            response = self.client.post("/api/review_translate/"+sid,
+                                        data={"endpoint":"http://localhost:11434/api/chat","key":"private-key"})
+            task = response.json["task_id"]
+            args = thread.call_args.kwargs["args"]
+        with patch.object(app, "call_chat", side_effect=[("太长"*60,{}), RuntimeError("private-key"), ("你好",{})]):
+            app.run_batch_task(*args)
+        status = self.client.get("/api/batch_status/"+task).json
+        self.assertEqual(status["status"], "done")
+        self.assertEqual(status["failed"], 1)
+        with self.client.get(status["report"]) as response:
+            self.assertNotIn(b"private-key", response.data)
+            report = json.loads(response.data)
+        self.assertEqual(len(report["failures"]), 2)
+        self.assertEqual(report["pages"][0]["regions"][0]["source"], "校正")
+        self.assertFalse(report["pages"][0]["regions"][0]["drawn"])
+        self.assertTrue(report["pages"][1]["regions"][0]["drawn"])
+        with self.client.get(status["download"]) as response, zipfile.ZipFile(io.BytesIO(response.data)) as book:
+            self.assertEqual(book.namelist(), ["2.png","10.png"])
+            self.assertEqual(book.read("2.png"), raw)
+            self.assertNotEqual(book.read("10.png"), raw)
