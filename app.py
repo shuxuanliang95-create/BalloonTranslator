@@ -2,7 +2,7 @@
 import os, io, json, zipfile, shutil, re, math, time, traceback, threading, uuid, tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, request, jsonify, send_file, render_template
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance
 from PIL import ImageFilter
@@ -20,7 +20,7 @@ try:
 except Exception:
     rarfile = None
 
-APP = Flask(__name__, static_folder=None)
+APP = Flask(__name__, static_folder=None, template_folder=".")
 WORK = Path(__file__).resolve().parent / "work"; WORK.mkdir(exist_ok=True)
 PP_OCR = None
 TASKS = {}
@@ -1348,7 +1348,7 @@ def inpaint_status():
 
 @APP.get("/")
 def index():
-    return send_file("index.html")
+    return render_template("index.html", desktop=APP.config.get("DESKTOP", False))
 
 # 发布包中的前端文件和 app.py 同级，只公开这两个资源。
 @APP.get("/static/app.css")
@@ -1535,6 +1535,9 @@ def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,
         report={'task_id':task_id,'total':total,'failed_pages':failed_pages,
                 'failures':issues,'usage':usage_total,'pages':report_pages}
         (task_dir/'result.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+        if APP.config.get("SAVE_RESULT"):
+            folder=APP.config["SAVE_RESULT"](task_id, out_path, task_dir/"result.json")
+            _task_update(task_id,result_folder=folder)
         _task_update(task_id,status='done',current_status='完成',failed=failed_pages,
                      message=f'全部完成：{total} 张；失败/部分失败 {failed_pages} 页；总耗时 {time.time()-started:.1f}s',
                      usage=usage_total,download=f'/api/task_download/{task_id}',report=f'/api/task_report/{task_id}')

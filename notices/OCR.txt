@@ -1,0 +1,2 @@
+PP-OCRv6_manga (Kellenok), Apache License 2.0. https://huggingface.co/Kellenok/PP-OCRv6_manga/tree/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a
+The original ONNX files have been renamed locally for compatibility.

@@ -1,0 +1,47 @@
+name: Windows desktop
+on:
+  push:
+    branches: [codex/windows-desktop]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install desktop dependencies
+        run: python -m pip install -r requirements.txt "pyinstaller>=6.12,<7" "pywebview>=5.4,<7"
+      - name: Verify OCR weights
+        run: python download_ppocr_manga_models.py
+      - name: Build portable EXE
+        run: |
+          python -m PyInstaller --onefile --windowed --noconfirm --name BalloonTranslator --collect-all onnxruntime --collect-all webview --add-data "models;models" --add-data "NotoSansSC.ttf;." --add-data "index.html;." --add-data "app.js;." --add-data "app.css;." --add-data "desktop.html;." --add-data "desktop.js;." --add-data "desktop.css;." desktop.py
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          Copy-Item notices dist/notices -Recurse
+          Copy-Item WINDOWS.md dist/
+          Get-FileHash dist/BalloonTranslator.exe | Format-List
+      - name: Test packaged server and OCR
+        run: |
+          $process = Start-Process dist/BalloonTranslator.exe -ArgumentList '--smoke-test' -PassThru
+          if (!$process.WaitForExit(120000) -or $process.ExitCode -ne 0) {
+            Get-Content "$env:LOCALAPPDATA/BalloonTranslator/desktop.log"
+            throw "Packaged OCR check failed"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BalloonTranslator-Windows-x64
+          path: dist/
+          if-no-files-found: error
+      - name: Test native window
+        run: |
+          $process = Start-Process dist/BalloonTranslator.exe -ArgumentList '--smoke-test','--window-test' -PassThru
+          if (!$process.WaitForExit(120000) -or $process.ExitCode -ne 0) {
+            Get-Content "$env:LOCALAPPDATA/BalloonTranslator/desktop.log"
+            throw "WebView2 window check failed"
+          }

@@ -13,6 +13,7 @@ function saveCfg(silent = false) {
   if (!silent) alert("已保存到本机浏览器");
 }
 (function () {
+  if ($("quick")) return;
   try {
     const c = JSON.parse(localStorage.getItem("jpmt109ollama") || "{}");
     for (const k of ["endpoint", "model", "key", "batch", "maxout", "timeout"]) if (c[k] != null) $(k).value = c[k];
@@ -36,7 +37,7 @@ async function testOllama() {
   } catch (e) { s.textContent = "Ollama 连接失败：" + e.message; }
 }
 
-async function startReview() {
+async function startReview(auto = false) {
   const f = $("ocrfile").files[0];
   if (!f) { alert("先选择图片或压缩包"); return; }
   $("ocrbtn").disabled = true;
@@ -50,13 +51,14 @@ async function startReview() {
     if (!r.ok || !d.ok) throw Error(d.error || "OCR 失败");
     sessionId = d.session_id;
     pagesMeta = Array.from({ length: d.total }, (_, i) => ({ i, confirmed: false }));
-    while (!await pollReview()) await new Promise(resolve => setTimeout(resolve, 700));
+    while (!await pollReview(auto)) await new Promise(resolve => setTimeout(resolve, 700));
+    if (auto) await translateLocked(true);
   } catch (e) {
     $("ocrstatus").textContent = "失败：" + e.message;
   } finally { $("ocrbtn").disabled = false; }
 }
 
-async function pollReview() {
+async function pollReview(auto) {
   if (!sessionId) throw Error("会话已结束");
   const r = await fetch("/api/review_status/" + sessionId + "?t=" + Date.now(), { cache: "no-store" });
   const d = await r.json();
@@ -64,6 +66,10 @@ async function pollReview() {
   $("ocrstatus").textContent = d.message || "";
   if (d.status === "error") throw Error(d.error || d.message || "OCR 失败");
   if (d.status === "ocr") return false;
+  if (auto) {
+    $("ocrstatus").textContent = "识别完成，正在翻译。";
+    return true;
+  }
   $("editorWrap").style.display = "block";
   pageIndex = 0;
   await loadPage(0);
@@ -470,7 +476,12 @@ function pushDone(name) {
   }
 }
 
-async function translateLocked() {
+async function translateLocked(auto = false) {
+  if ($("quick")) {
+    $("progressCard").hidden = false;
+    $("progressCard").scrollIntoView({block:"start"});
+    $("translatebtn").hidden = auto;
+  }
   if (!sessionId) { alert("请先 OCR 并确认框"); return; }
   $("report").style.display = "none";
   $("translatebtn").disabled = true; $("download").style.display = "none";
@@ -478,13 +489,14 @@ async function translateLocked() {
   $("barfill").style.width = "0%"; $("statTotal").textContent = "0"; $("statDone").textContent = "0"; $("statFail").textContent = "0";
   $("status").textContent = "正在按锁定框创建翻译任务…";
   try {
-    saveCfg(true); await savePage(true);
+    if (!$("quick")) saveCfg(true);
+    if (!auto) await savePage(true);
     const fd = new FormData();
     for (const k of ["endpoint", "model", "key", "batch", "maxout", "timeout"]) fd.append(k, $(k).value);
     const r = await fetch("/api/review_translate/" + sessionId, { method: "POST", body: fd });
     const d = await r.json();
     if (!r.ok || !d.ok) throw Error(d.error || "创建任务失败");
-    currentTask = d.task_id; lastCompleted = 0; pollBatch();
+    currentTask = d.task_id; lastCompleted = 0; await pollBatch();
   } catch (e) {
     $("status").textContent = "失败：" + e.message; $("translatebtn").disabled = false;
   }
@@ -509,7 +521,11 @@ async function pollBatch() {
       $("batchPreview").style.display = "block";
     }
     if (d.status === "done") {
-      if (d.report) {
+      if (d.result_folder && $("openTask")) {
+        $("openTask").hidden = false;
+        $("openTask").dataset.task = d.task_id;
+        $("status").textContent += "\n已保存至 " + d.result_folder;
+      } else if (d.report) {
         $("report").href = d.report;
         $("report").style.display = "inline-block";
       }
@@ -518,7 +534,8 @@ async function pollBatch() {
       $("translatebtn").disabled = false; currentTask = null; return;
     }
     if (d.status === "error") throw Error(d.error || d.message || "批量任务失败");
-    setTimeout(pollBatch, 800);
+    await new Promise(resolve => setTimeout(resolve, 800));
+    return pollBatch();
   } catch (e) {
     $("status").textContent = "失败：" + e.message;
     $("currentStatus").textContent = "任务停止：" + e.message;

@@ -1,0 +1,34 @@
+  <header class="mast">
+    <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
+      <rect width="44" height="44" rx="13" fill="#176551"/>
+      <path fill="white" d="M9 10h26v20H22l-8 6v-6H9z"/>
+      <path d="M15 16h14M15 21h10" stroke="#176551" stroke-width="3"/>
+    </svg>
+    <div><h1>漫画翻译</h1><span>BalloonTranslator</span></div>
+    <button class="outline" id="openAll">打开结果文件夹</button>
+  </header>
+  <section class="tools">
+    <strong id="ocrCheck">正在加载 OCR…</strong>
+    <label for="model">本地翻译模型</label>
+    <select id="model" aria-label="本地翻译模型"><option>hy-mt2-7b</option></select>
+    <button id="refresh" class="outline">重新检测</button>
+    <div role="status" id="setup" hidden></div>
+    <input type="hidden" id="endpoint" value="http://127.0.0.1:11434/api/chat">
+    <input type="hidden" id="key" value="ollama"><input type="hidden" id="batch" value="1">
+    <input type="hidden" id="maxout" value="1600"><input type="hidden" id="timeout" value="180">
+  </section>
+  <div class="card">
+    <label id="dropzone">
+      <svg width="48" height="48" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+        <rect x="5" y="6" width="38" height="36" rx="6"/><circle cx="16" cy="17" r="4"/>
+        <path d="m6 35 9-9 7 7 10-13 11 14"/>
+      </svg>
+      <strong id="chosen">拖入漫画，或点击选择文件</strong>
+      <span>单张图片或整本 ZIP、CBZ、7Z 压缩包</span>
+      <input id="ocrfile" type="file" accept=".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.zip,.cbz,.7z,.rar">
+    </label>
+    <div class="actions">
+      <button id="quick" disabled>一键翻译</button>
+      <button id="ocrbtn" class="outline" disabled>先校对文字框</button>
+    </div>
+    <div id="ocrstatus" role="status">日文 → 简体中文　·　使用本机 Ollama 和 OpenCV 擦字</div>

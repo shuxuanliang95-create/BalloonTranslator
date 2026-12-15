@@ -5,9 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>JP Manga Translator v12.6 - 人工框选</title>
 <link rel="stylesheet" href="/static/app.css">
+{% if desktop %}<link rel="stylesheet" href="/desktop.css">{% endif %}
 </head>
 <body>
 <div class="wrap">
+{% if desktop %}
+  {% include "desktop.html" %}
+{% else %}
   <div class="card">
     <h1>JP Manga Translator v12.6</h1>
     <div class="hint">以 v12.5 为底：OCR 后先进入人工框选，确认后才翻译。手动锁定的框不再自动拆分或合并。气泡继续原来的气泡排版；拉成大框的长对白用横排中文。中文字号已再加大，描边与对比加强。同一句话的碎框会在初次识别时合成一个框。OCR / Hy-MT2 / AI 擦字核心未改。</div>
@@ -38,6 +42,7 @@
     <input id="ocrfile" type="file" accept=".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.zip,.cbz,.7z,.rar">
     <button id="ocrbtn" onclick="startReview()">运行 OCR 并进入框选</button>
     <div id="ocrstatus" class="mono">等待选择文件…</div>
+{% endif %}
     <div id="editorWrap" style="display:none;margin-top:10px">
       <div class="toolbar">
         <button type="button" id="toolSelect" onclick="setTool('select')">选择 V</button>
@@ -71,12 +76,12 @@
     </div>
   </div>
 
-  <div class="card">
-    <h2>第二步：批量整本翻译</h2>
+  <div class="card" id="progressCard">
+    <h2>{{ "翻译进度" if desktop else "第二步：批量整本翻译" }}</h2>
     <div class="two-col">
       <div>
-        <div class="hint">确认区域后再点开始。进度条、页数和右侧预览与 v12.5 相同。</div>
-        <button id="translatebtn" onclick="translateLocked()">一键开始批量翻译并生成 ZIP</button>
+        {% if not desktop %}<div class="hint">确认区域后再点开始。进度条、页数和右侧预览与 v12.5 相同。</div>{% endif %}
+        <button id="translatebtn" onclick="translateLocked()">{{ "确认并翻译全部页面" if desktop else "一键开始批量翻译并生成 ZIP" }}</button>
         <div id="status" class="mono">等待锁定页面…</div>
         <div class="bar"><span id="barfill"></span></div>
         <div class="stats">
@@ -84,6 +89,7 @@
           <div class="stat">已完成<b id="statDone">0</b></div>
           <div class="stat">失败/部分失败页<b id="statFail">0</b></div>
         </div>
+        {% if desktop %}<button id="openTask" hidden>打开本次结果文件夹</button>{% endif %}
         <a id="download" style="display:none;margin-top:10px" target="_blank">下载完成的 ZIP / CBZ</a>
         <a id="report" style="display:none;margin:10px 0 0 12px" download>下载校对报告（JSON）</a>
       </div>
@@ -95,9 +101,10 @@
         <div id="queue" class="queue"></div>
       </div>
     </div>
-    <div class="hint" style="margin-top:8px">默认串行处理，保证右侧预览严格按页序更新；每完成一张就更新一次预览。即使某一页失败，也会把原图保留在输出 ZIP 中并继续下一页。</div>
+    <div class="hint" style="margin-top:8px">翻译失败的页面保留原图，继续处理下一页。{% if desktop %}结果与校对报告自动保存在 %LOCALAPPDATA%\BalloonTranslator\Results。{% endif %}</div>
   </div>
 </div>
 <script src="/static/app.js"></script>
+{% if desktop %}<script src="/desktop.js"></script>{% endif %}
 </body>
 </html>

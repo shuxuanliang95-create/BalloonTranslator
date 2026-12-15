@@ -1,0 +1,153 @@
+"""Windows WebView2 shell. The local HTTP server lives only as long as the window."""
+import ctypes
+import logging
+import multiprocessing
+import os
+from pathlib import Path
+import secrets
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+
+
+def save_result(root, task_id, archive, report):
+    """Publish only complete results, with a directly viewable image for single pages."""
+    root.mkdir(parents=True, exist_ok=True)
+    name = time.strftime("%Y-%m-%d_%H-%M-%S_") + task_id
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        stage = Path(tmp) / name
+        stage.mkdir()
+        with zipfile.ZipFile(archive) as book:
+            if len(book.namelist()) == 1:
+                page = book.namelist()[0]
+                ext = Path(page).suffix.lower()
+                with book.open(page) as src, (stage / ("翻译结果" + ext)).open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            else:
+                shutil.copyfile(archive, stage / "翻译结果.zip")
+        shutil.copyfile(report, stage / "校对报告.json")
+        stage.rename(root / name)
+    return name
+
+
+def desktop_app(work, results, ticket):
+    import app
+    from flask import abort, jsonify, redirect, request, send_file
+
+    app.WORK = work
+    server = app.APP
+    server.config["DESKTOP"] = True
+    server.config["SAVE_RESULT"] = lambda *args: save_result(results, *args)
+
+    @server.before_request
+    def local_only():
+        if request.path == "/launch" and secrets.compare_digest(request.args.get("key", ""), ticket):
+            response = redirect("/")
+            response.set_cookie("bt_window", ticket, httponly=True, samesite="Strict")
+            response.headers["Referrer-Policy"] = "no-referrer"
+            return response
+        if not secrets.compare_digest(request.cookies.get("bt_window", ""), ticket):
+            abort(403)
+        if request.method == "POST" and request.headers.get("Origin") != request.host_url.rstrip("/"):
+            abort(403)
+
+    @server.get("/desktop.css")
+    def desktop_style():
+        return send_file("desktop.css")
+
+    @server.get("/desktop.js")
+    def desktop_script():
+        return send_file("desktop.js")
+
+    @server.post("/desktop/results")
+    def open_results():
+        task_id = request.form.get("task_id")
+        folder = results
+        if task_id:
+            with app.TASK_LOCK:
+                name = app.TASKS.get(task_id, {}).get("result_folder")
+            if not name:
+                return jsonify(ok=False, error="结果尚未保存"), 404
+            folder = results / name
+        results.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(folder)
+        except OSError:
+            return jsonify(ok=False, error=f"请手动打开 {folder}"), 500
+        return jsonify(ok=True)
+
+    return server
+
+
+def smoke_test(server):
+    from PIL import Image, ImageDraw
+    import app
+
+    image = Image.new("RGB", (600, 300), "white")
+    ImageDraw.Draw(image).text((50, 40), "こんにちは世界", font=app.font_for(60), fill="black")
+    if not any(item.get("text") for item in app.run_ocr(image)):
+        raise RuntimeError("OCR returned no text")
+    if not app.draw_chinese(image, [45, 40, 500, 130], "你好，世界！"):
+        raise RuntimeError("Could not typeset test page")
+    import requests
+    with requests.Session() as session:
+        session.trust_env = False
+        session.get(server, timeout=10).raise_for_status()
+        for asset in ("desktop.js", "desktop.css", "static/app.js", "static/app.css"):
+            session.get(server.split("/launch")[0] + "/" + asset, timeout=10).raise_for_status()
+
+
+def main(base, smoke):
+    import webview
+    from werkzeug.serving import make_server
+
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)
+    ticket = secrets.token_urlsafe(32)
+    with tempfile.TemporaryDirectory(dir=base, ignore_cleanup_errors=True) as work:
+        app = desktop_app(Path(work), base / "Results", ticket)
+        server = make_server("127.0.0.1", 0, app, threaded=True)
+        url = f"http://127.0.0.1:{server.server_port}/launch?key={ticket}"
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            if smoke:
+                smoke_test(url)
+                if "--window-test" not in sys.argv:
+                    return
+            window = webview.create_window("BalloonTranslator  ·  漫画翻译", url,
+                                           width=1160, height=820, min_size=(820, 600),
+                                           confirm_close=not smoke, background_color="#F2F4F8")
+            loaded = threading.Event()
+            if smoke:
+                def check_window():
+                    try:
+                        if window.evaluate_js('document.getElementById("quick") !== null && typeof startReview === "function"'):
+                            loaded.set()
+                    finally:
+                        window.destroy()
+                window.events.loaded += check_window
+            webview.start(gui="edgechromium", private_mode=True,
+                          localization={"global.quitConfirmation": "要退出漫画翻译吗？未完成的任务将停止，已保存的结果会保留。"})
+            if smoke and not loaded.is_set():
+                raise RuntimeError("WebView2 did not load the desktop page")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "BalloonTranslator"
+    base.mkdir(parents=True, exist_ok=True)
+    smoke = "--smoke-test" in sys.argv
+    logging.basicConfig(filename=base / "desktop.log", encoding="utf-8", level=logging.WARNING)
+    try:
+        main(base, smoke)
+    except Exception as exc:
+        logging.exception("Desktop startup failed")
+        if not smoke and os.name == "nt":
+            ctypes.windll.user32.MessageBoxW(0, f"启动失败，请检查 Microsoft Edge WebView2 运行时。\n{exc}\n日志：{base / 'desktop.log'}", "BalloonTranslator", 16)
+        sys.exit(1)
