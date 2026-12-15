@@ -370,7 +370,7 @@ def order_manga_items(items):
     return out
 
 def _text_key(s):
-    s=re.sub(r"\\s+","",str(s or ""))
+    s=re.sub(r"\s+","",str(s or ""))
     return s.strip()
 
 def dedup_ocr_items(items):
@@ -484,7 +484,8 @@ def run_ocr(img,boxes=None,progress=None):
     """v11: one dedicated manga OCR model does both detection and recognition."""
     engine=get_pp_ocr()
     if boxes is None:
-        return merge_sentence_items(img, engine.ocr_page(img,progress=progress))
+        # Keep original OCR boxes for review and erasing. The layout stage alone groups text.
+        return dedup_ocr_items(order_manga_items(engine.ocr_page(img,progress=progress)))
     # When caller already has detector boxes, recognize those boxes only.
     items=[]; total=len(boxes)
     for idx,b in enumerate(boxes,1):
@@ -1062,7 +1063,7 @@ def _same_region_pair(img,a,b,page_w,page_h):
     uw,uh=_box_dims(union)
     if uw>page_w*0.26 or uh>page_h*0.30:
         return False
-    if _dark_separator_between(img,a,b):
+    if _dark_separator_between(img,a,b) or _dark_separator_between(img,b,a):
         return False
 
     va=ah>aw*1.12; vb=bh>bw*1.12
@@ -1070,14 +1071,21 @@ def _same_region_pair(img,a,b,page_w,page_h):
         ygap=max(0,max(ay1,by1)-min(ay2,by2))
         xover=max(0,min(ax2,bx2)-max(ax1,bx1))/max(1,min(aw,bw))
         xcenter=abs(acx-bcx)
-        same_col = xover>=0.68 and xcenter<=max(14,int(0.65*max(aw,bw))) and ygap<=max(18,int(1.15*min(ah,bh)))
-        # 两个并排竖栏只有在横向几乎重叠时才允许合并，避免右侧两句话被吃成一个大框。
-        return same_col and _gap_is_light(img,a,b)
+        same_col = xover>=0.68 and xcenter<=max(14,int(0.65*max(aw,bw))) and ygap<=max(6,int(0.85*min(aw,bw)))
+        # Adjacent narrow columns: very close, similar character width and strong
+        # vertical overlap. The separator and light-gap checks still apply.
+        xgap=max(0,max(ax1,bx1)-min(ax2,bx2))
+        yover=max(0,min(ay2,by2)-max(ay1,by1))/max(1,min(ah,bh))
+        adjacent_cols=(xover<=0.20 and yover>=0.80 and
+                       min(aw,bw)/max(aw,bw)>=0.65 and
+                       xgap<=max(4,int(0.45*min(aw,bw))) and
+                       abs(acy-bcy)<=0.25*max(ah,bh))
+        return (same_col or adjacent_cols) and _gap_is_light(img,a,b)
     if (not va) and (not vb):
         xgap=max(0,max(ax1,bx1)-min(ax2,bx2))
         yover=max(0,min(ay2,by2)-max(ay1,by1))/max(1,min(ah,bh))
         ycenter=abs(acy-bcy)
-        same_line = yover>=0.68 and ycenter<=max(14,int(0.65*max(ah,bh))) and xgap<=max(18,int(1.15*min(aw,bw)))
+        same_line = yover>=0.68 and ycenter<=max(14,int(0.65*max(ah,bh))) and xgap<=max(6,int(0.85*min(ah,bh)))
         return same_line and _gap_is_light(img,a,b)
     # 横竖混合时，除非高度重叠且 IoU 很高，否则绝不合并。
     return box_iou(a,b)>=0.48
@@ -1112,7 +1120,17 @@ def _cluster_text_boxes(img, items):
 
     out=[]
     for g in groups:
-        g=sorted(g,key=lambda q:(q['box'][1],q['box'][0]))
+        vertical=all(_box_dims(q['box'])[1]>1.12*_box_dims(q['box'])[0] for q in g)
+        if vertical:
+            # Same-column fragments are top-to-bottom; side-by-side columns read right-to-left.
+            column_width=max(1,min(_box_dims(q['box'])[0] for q in g))
+            centers=[(q['box'][0]+q['box'][2])/2 for q in g]
+            if max(centers)-min(centers)<=0.5*column_width:
+                g=sorted(g,key=lambda q:q['box'][1])
+            else:
+                g=sorted(g,key=lambda q:(-(q['box'][0]+q['box'][2])/2,q['box'][1]))
+        else:
+            g=sorted(g,key=lambda q:(q['box'][1],q['box'][0]))
         srcs=[str(q.get('text','')).strip() for q in g if str(q.get('text','')).strip()]
         if not srcs: continue
         x1=min(q['box'][0] for q in g); y1=min(q['box'][1] for q in g)
@@ -1181,7 +1199,7 @@ def _merge_body_clusters(img, clustered):
         box=[max(0,x1-pad_x),max(0,y1-pad_y),min(img.width,x2+pad_x),min(img.height,y2+pad_y)]
         text='\n'.join(str(q.get('text','')).strip() for q in g if str(q.get('text','')).strip())
         out.append({'id':next_id,'box':box,'text':text,'type':'body_para',
-                    'member_ids':[q['id'] for q in g], 'member_boxes':[q['box'] for q in g],
+                    'member_ids':[q['id'] for q in g], 'member_boxes':[b for q in g for b in (q.get('member_boxes') or [q['box']])],
                     'layout':'horizontal_paragraph'})
         next_id+=1
     return order_manga_items(out)
