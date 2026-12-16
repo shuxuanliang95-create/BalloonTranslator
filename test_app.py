@@ -166,3 +166,44 @@ class AppTests(unittest.TestCase):
             self.assertEqual(book.namelist(), ["2.png","10.png"])
             self.assertEqual(book.read("2.png"), raw)
             self.assertNotEqual(book.read("10.png"), raw)
+
+
+class ProofreadingTests(unittest.TestCase):
+    def test_columns_and_boundaries(self):
+        im = Image.new("RGB", (600, 800), "white")
+        cols = [{"box":[x, 80 + i, x+19, 137+i], "text":str(i)}
+                for i,x in enumerate((20,42,64,86))]
+        merged = app.merge_sentence_items(im, cols)
+        self.assertEqual([q["text"] for q in merged], ["3210"])
+        self.assertEqual(len(merged[0]["member_boxes"]), 4)
+        ImageDraw.Draw(im).line((62,70,62,150), fill="black")
+        self.assertEqual(len(app.merge_sentence_items(im, cols[::-1])), 2)
+        self.assertEqual(len(app.merge_sentence_items(im, [cols[0], {"box":[41,103,62,160]}])), 2)
+
+    def test_narrow_text_and_overlap(self):
+        im = Image.new("RGB", (720, 640), "white")
+        items = [{"id":1,"box":[18,100,230,174]}, {"id":2,"box":[70,10,116,140]}]
+        failures = []
+        before = im.copy()
+        drawn = app._render_translations(im, items, {1:"大框",2:"这是一个用于检查中文竖排的窄框示例。"}, failures)
+        self.assertEqual(drawn, {2})
+        self.assertEqual(failures[0]["kind"], "region_overlap")
+        self.assertEqual(failures[0]["conflict_with"], 2)
+        self.assertEqual(im.crop((0,140,240,200)).tobytes(), before.crop((0,140,240,200)).tobytes())
+
+    def test_effect_guard(self):
+        im = Image.new("RGB", (600,400), "white")
+        ImageDraw.Draw(im).rectangle((50,40,190,130), fill="black")
+        before = im.tobytes()
+        failures = []
+        app._render_translations(im, [{"id":1,"box":[50,40,330,120]}], {1:"图"}, failures)
+        self.assertEqual(failures[0]["kind"], "possible_effect")
+        self.assertEqual(im.tobytes(), before)
+
+    def test_override_avoids_model(self):
+        rows = [{"id":1,"zh":" 手动译文 ","text":"一"},{"id":2,"text":"二","zh":" "}]
+        with patch.object(app, "call_chat", return_value=("自动译文",{})) as chat:
+            got,_,errors = app.chunked_translate("http://localhost:11434/api/chat","","",rows,1,80)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(got, {1:"手动译文",2:"自动译文"})
+        self.assertFalse(errors)

@@ -4,7 +4,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, request, jsonify, send_file, render_template
 import requests
-from PIL import Image, ImageDraw, ImageFont, ImageEnhance
+from PIL import Image, ImageDraw, ImageFont
 from PIL import ImageFilter
 from manga_inpaint import inpaint as ai_inpaint, is_ready as ai_inpaint_ready
 import numpy as np
@@ -450,7 +450,20 @@ def merge_sentence_items(img, items):
             and uw <= W * 0.55
             and uh <= H * 0.22
         )
-        return vertical or horizontal
+        if not (vertical or horizontal):
+            return False
+        # 竖排列首错开太多、列间隔过大或有边线时，宁可分开校对。
+        if horizontal and min(ah, bh) > min(aw, bw):
+            if (abs(ay1-by1) > max(7, 0.19*max(ah,bh))
+                    or xgap > max(6, 0.38*min(aw,bw))):
+                return False
+        left, right = sorted((a,b), key=lambda r: r[0])
+        upper, lower = sorted((a,b), key=lambda r: r[1])
+        if left[2] <= right[0]:
+            return not _dark_separator_between(img, left, right)
+        if upper[3] <= lower[1]:
+            return not _dark_separator_between(img, upper, lower)
+        return True
 
     changed = True
     while changed:
@@ -470,12 +483,14 @@ def merge_sentence_items(img, items):
     for i, g in enumerate(groups, 1):
         box = [int(v) for v in box_of(g)]
         tall = box[3] - box[1] > (box[2] - box[0]) * 1.1
-        if tall:
+        columns = sum(y2-y1 > 1.4*(x2-x1) for x1,y1,x2,y2 in (q["box"] for q in g))
+        if tall or columns > len(g)/2:
             g = sorted(g, key=lambda q: (-(q["box"][0] + q["box"][2]) / 2, q["box"][1]))
         else:
             g = sorted(g, key=lambda q: (q["box"][1], q["box"][0]))
         text = "".join(str(q.get("text") or "").strip() for q in g if str(q.get("text") or "").strip())
-        out.append({"id": i, "box": box, "text": text})
+        out.append({"id": i, "box": box, "text": text,
+                    "member_boxes": [list(q["box"]) for q in g]})
     return out
 
 
@@ -707,11 +722,6 @@ def _use_bold(img, box):
         pass
     return False
 
-def enhance_final_image(img):
-    img=ImageEnhance.Contrast(img).enhance(1.10)
-    img=ImageEnhance.Sharpness(img).enhance(1.08)
-    return img
-
 def _text_ink_mask(img,box):
     """生成局部文字笔画 mask：优先检测相对局部背景更暗的笔画，减少漏擦。"""
     x1,y1,x2,y2=map(int,box)
@@ -915,6 +925,14 @@ def draw_item_chinese(img, item, text):
             low = size + 1
         else:
             high = size - 1
+    if best is None and pad > 1:
+        # 最小字号仍溢出时，先缩小内边距，保持描边和框外像素不变。
+        font = font_for(10, bold)
+        for pad in range(pad-1, 0, -1):
+            layout = _layout_lines(draw, text, font, w-2*pad, h-2*pad, vertical, paragraph)
+            if layout:
+                best = font, layout
+                break
     if best is None:
         return False
     font, layout = best
@@ -936,11 +954,34 @@ def draw_chinese(img, box, text, region_type="bubble"):
 
 
 def _render_translations(img, items, translations, failures):
+    # 先在未经擦写的页面上检查冲突，不能让后画的大框抹去相邻对白。
+    def area(item):
+        x,y,r,b = item["box"]
+        return max(1,r-x)*max(1,b-y)
+
+    accepted = []
+    candidates = [i for i in items if i["id"] in translations]
+    for item in sorted(candidates, key=area):
+        x,y,r,b = item["box"]
+        for other in accepted:
+            l,t,u,v = other["box"]
+            overlap = max(0,min(r,u)-max(x,l))*max(0,min(b,v)-max(y,t))
+            if overlap >= 0.15*area(other):
+                failures.append({"kind":"region_overlap", "ids":[item["id"]],
+                                 "conflict_with":other["id"], "message":"文字框重叠，已跳过较大的框。"})
+                break
+        else:
+            # 横跨网点、人物和留白的大型特效字，不宜用气泡擦字器处理。
+            if not item.get("zh") and r-x >= img.width*0.23 and r-x >= 2*(b-y):
+                gray = np.asarray(img.crop((x,y,r,b)).convert("L"))
+                if gray.size and np.mean(gray < 145) > 0.36 and np.mean(gray > 210) > 0.12:
+                    failures.append({"kind":"possible_effect", "ids":[item["id"]],
+                                     "message":"疑似画面特效，已保留原图。核实后可填写译文。"})
+                    continue
+            accepted.append(item)
     drawn = set()
-    for item in items:
+    for item in accepted:
         key = item["id"]
-        if key not in translations:
-            continue
         if draw_item_chinese(img, item, translations[key]):
             drawn.add(key)
         else:
@@ -1111,7 +1152,7 @@ def _cluster_text_boxes(img, items):
         box=[max(0,x1-pad),max(0,y1-pad),min(page_w,x2+pad),min(page_h,y2+pad)]
         out.append({'id':g[0]['id'],'box':box,'text':'\n'.join(srcs),
                     'type':'bubble_group','member_ids':[q['id'] for q in g],
-                    'member_boxes':[q['box'] for q in g],'layout':'bubble'})
+                    'member_boxes':[m for q in g for m in q.get('member_boxes') or [q['box']]],'layout':'bubble'})
     return order_manga_items(out)
 
 def _find_body_clusters(img, items):
@@ -1166,7 +1207,7 @@ def _merge_body_clusters(img, clustered):
         box=[max(0,x1-pad_x),max(0,y1-pad_y),min(img.width,x2+pad_x),min(img.height,y2+pad_y)]
         text='\n'.join(str(q.get('text','')).strip() for q in g if str(q.get('text','')).strip())
         out.append({'id':next_id,'box':box,'text':text,'type':'body_para',
-                    'member_ids':[q['id'] for q in g], 'member_boxes':[q['box'] for q in g],
+                    'member_ids':[q['id'] for q in g], 'member_boxes':[m for q in g for m in q.get('member_boxes') or [q['box']]],
                     'layout':'horizontal_paragraph'})
         next_id+=1
     return order_manga_items(out)
@@ -1300,6 +1341,8 @@ def _translate_unit_batch(endpoint,key,model,units,timeout,maxout):
 
 def chunked_translate(endpoint,key,model,items,timeout,maxout,batch_size=4):
     """v11：云端可小批量；Ollama+Hy-MT2 单条调用，按官方译文格式解析。"""
+    overrides = {x["id"]:x["zh"].strip() for x in items if (x.get("zh") or "").strip()}
+    items = [x for x in items if x["id"] not in overrides]
     units=build_translation_units(items)
     if _is_ollama_endpoint(endpoint):
         batch_size=1
@@ -1326,7 +1369,7 @@ def chunked_translate(endpoint,key,model,items,timeout,maxout,batch_size=4):
             failures.append({'kind':'content_rejected','code':e.code,'message':str(e),'ids':[x['id'] for x in batch]})
         except Exception as e:
             failures.append({'kind':'batch_error','message':str(e),'ids':[x['id'] for x in batch]})
-    trans={}
+    trans=dict(overrides)
     for orig_id,parts in trans_by_orig.items():
         item=next((x for x in items if x['id']==orig_id),None)
         if item and item.get('type')=='body_para':
@@ -1509,11 +1552,10 @@ def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,
                     trans,u,local_failures=chunked_translate(endpoint,key,model,valid,timeout,maxout,batch_size=batch) if valid else ({},{},[])
                     _task_update(task_id,current_status='AI擦字+排版',message=f'第 {page_no}/{total}：擦字与排版…')
                     drawn=_render_translations(img,valid,trans,local_failures)
-                    if drawn and not local_failures:
-                        img=enhance_final_image(img)
                     output=_encode_output_image(img,name) if drawn else raw_bytes
                     regions=[{"id":x["id"],"box":x["box"],"source":x.get("text",""),
-                              "translation":trans.get(x["id"]),"drawn":x["id"] in drawn}
+                              "kind":x.get("kind","bubble"),"member_boxes":x.get("member_boxes") or [x["box"]],
+                              "manual":bool(x.get("zh")), "translation":trans.get(x["id"]),"drawn":x["id"] in drawn}
                              for x in valid]
                     for k in usage_total: usage_total[k]+=int(u.get(k,0) or 0)
                     status='部分失败' if local_failures else '完成'
@@ -1534,12 +1576,14 @@ def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,
                 if local_failures:
                     failed_pages+=1
                 failures.extend({'page':page_no,'name':name,**fe} for fe in local_failures)
-                report_pages.append({"page":page_no,"name":name,"regions":regions})
+                report_pages.append({"page":page_no,"name":name,"regions":regions,
+                                     **({"width":img.width,"height":img.height} if regions else {})})
                 _task_update(task_id,current_status=status,completed=page_no,failed=failed_pages,
                              translated=len(drawn),message=message,completed_name=name)
         # 报告只包含校对字段，不导出服务商响应正文、密钥或本地错误路径。
-        issues=[{k:f[k] for k in ("page","name","kind","ids") if k in f} for f in failures]
+        issues=[{k:f[k] for k in ("page","name","kind","ids","conflict_with") if k in f} for f in failures]
         report={'task_id':task_id,'total':total,'failed_pages':failed_pages,
+                'model':'Hy-MT2-1.8B-Q4_K_M' if model=='bundled' else model,
                 'failures':issues,'usage':usage_total,'pages':report_pages}
         (task_dir/'result.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
         if APP.config.get("SAVE_RESULT"):
@@ -1648,11 +1692,12 @@ def run_review_ocr(sid):
             items=run_ocr(img)
             boxes=[]
             for it in items:
-                box=_review_bounds(img, list(map(int,it['box'])))
+                members=[_review_bounds(img, list(map(int,m))) for m in it.get('member_boxes') or [it['box']]]
+                box=[fn(m[axis] for m in members) for axis,fn in enumerate((min,min,max,max))]
                 boxes.append({
                     'id':it['id'],'box':box,'text':str(it.get('text') or ''),
                     'kind':auto_kind(img,box),'locked':False,
-                    'member_boxes':[box]
+                    'member_boxes':members
                 })
             page['boxes']=boxes; page['width'],page['height']=img.size
             st['completed']=i+1
@@ -1733,6 +1778,7 @@ def api_review_save(sid,idx):
         members=b.get('member_boxes') or [list(box)]
         cleaned.append({
             'id':int(b.get('id') or i),'box':[int(x) for x in box],
+            'zh':str(b.get('zh') or '').strip(),
             'text':str(b.get('text') or ''),'kind': 'long' if b.get('kind')=='long' else 'bubble',
             'locked':True,'member_boxes':[[int(x) for x in m] for m in members if isinstance(m,(list,tuple)) and len(m)==4] or [list(map(int,box))]
         })

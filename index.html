@@ -55,6 +55,8 @@
         <button type="button" class="ghost" onclick="recognizeSelected()">重识别本框</button>
         <button type="button" class="ghost" onclick="prevPage()">上一页</button>
         <button type="button" class="ghost" onclick="nextPage()">下一页</button>
+        <button type="button" class="ghost" onclick="document.getElementById('proofFile').click()">导入本页校对稿</button>
+        <input type="file" id="proofFile" accept=".json" hidden>
         <span class="hint" id="pageMeta"></span>
       </div>
       <div class="hint" id="mergeHint">右键拖动移动画面；滚轮以光标为中心缩放；先点框再点合并再点第二个框。Ctrl+Z 撤回。</div>
@@ -69,7 +71,11 @@
             <button type="button" id="kindLong" class="ghost" onclick="setKind('long')">长对白</button>
           </div>
           <div class="hint" style="margin:6px 0">气泡沿用原来的竖/横排；拉成大框或标成长对白后，内部用横排中文。</div>
-          <textarea id="boxText" placeholder="OCR 文字，可直接修改"></textarea>
+          <label for="boxText">原文</label>
+          <textarea id="boxText" placeholder="选择文字框后可修改原文"></textarea>
+          <label for="boxZh">中文译文</label>
+          <textarea id="boxZh" placeholder="留空自动翻译，填入中文则直接排版"></textarea>
+          <div class="hint" id="proofStatus" role="status"></div>
           <button type="button" onclick="lockPage()">锁定本页</button>
           <button type="button" class="sec" onclick="lockAll()">全部按当前框锁定</button>
         </div>

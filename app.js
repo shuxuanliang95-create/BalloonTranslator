@@ -81,10 +81,10 @@ async function loadPage(i) {
   const d = await r.json();
   if (!r.ok || !d.ok) throw Error(d.error || "读页失败");
   pageIndex = i;
+  $("proofStatus").textContent = "";
   pageState = { width: d.width, height: d.height, boxes: d.boxes || [], name: d.name, confirmed: d.confirmed };
   selected = [];
   mergeFrom = null; undoStack = []; redoStack = []; undoKind = ""; textUndoId = null;
-  $("pageMeta").textContent = `${i + 1}/${pagesMeta.length}  ${d.name}  ${pageState.boxes.length} 框`;
   renderFilm();
   mountStage(d.image_url + "?t=" + Date.now());
   syncSide();
@@ -202,11 +202,12 @@ function onDown(e) {
     }
     if (!selected.includes(box.id)) selected = [box.id];
     const h = handleAt(box, p);
-    if (h) drag = { type: "resize", id: box.id, handle: h, x: p.x, y: p.y, orig: box.box.slice(), snapped: false };
+    if (h) drag = { type: "resize", id: box.id, handle: h, x: p.x, y: p.y, orig: box.box.slice(), members: box.member_boxes, snapped: false };
     else {
       const orig = {};
       pageState.boxes.forEach((b) => { if (selected.includes(b.id)) orig[b.id] = b.box.slice(); });
-      drag = { type: "move", x: p.x, y: p.y, orig, snapped: false };
+      const members = Object.fromEntries(pageState.boxes.filter(b => orig[b.id]).map(b => [b.id,b.member_boxes]));
+      drag = { type: "move", x: p.x, y: p.y, orig, members, snapped: false };
     }
     drawBoxes(); syncSide(); return;
   }
@@ -237,8 +238,12 @@ function onMove(e) {
     pageState.boxes.forEach((b) => {
       if (!drag.orig[b.id]) return;
       const o = drag.orig[b.id];
-      b.box = clip([o[0] + dx, o[1] + dy, o[2] + dx, o[3] + dy]);
-      if (b.member_boxes && b.member_boxes.length === 1) b.member_boxes = [b.box.slice()];
+      const mx = Math.max(-o[0], Math.min(pageState.width-o[2], Math.round(dx)));
+      const my = Math.max(-o[1], Math.min(pageState.height-o[3], Math.round(dy)));
+      b.box = [o[0]+mx, o[1]+my, o[2]+mx, o[3]+my];
+      if (b.member_boxes?.length > 1) {
+        b.member_boxes = drag.members[b.id].map(([l,t,r,u]) => clip([l+mx,t+my,r+mx,u+my]));
+      } else b.member_boxes = [b.box.slice()];
       b.locked = true;
     });
     drawBoxes(); return;
@@ -246,7 +251,11 @@ function onMove(e) {
   if (drag.type === "resize") {
     const b = pageState.boxes.find((x) => x.id === drag.id); if (!b) return;
     b.box = clip(resize(drag.orig, drag.handle, p.x - drag.x, p.y - drag.y));
-    if (b.member_boxes && b.member_boxes.length === 1) b.member_boxes = [b.box.slice()];
+    const [l,t,r,u] = b.box;
+    b.member_boxes = drag.members?.length > 1
+      ? drag.members.map(m => [Math.max(m[0],l),Math.max(m[1],t),Math.min(m[2],r),Math.min(m[3],u)])
+          .filter(m => m[2]>m[0] && m[3]>m[1]) : [b.box.slice()];
+    if (!b.member_boxes.length) b.member_boxes = [b.box.slice()];
     b.locked = true; drawBoxes();
   }
 }
@@ -295,7 +304,7 @@ function drawBoxes() {
     el.className = "bbox" + (b.kind === "long" ? " long" : "") + (selected.includes(b.id) || mergeFrom === b.id ? " on" : "");
     el.style.left = b.box[0] + "px"; el.style.top = b.box[1] + "px";
     el.style.width = (b.box[2] - b.box[0]) + "px"; el.style.height = (b.box[3] - b.box[1]) + "px";
-    const tag = document.createElement("span"); tag.className = "tag"; tag.textContent = b.id + (b.kind === "long" ? " 长" : "");
+    const tag = document.createElement("span"); tag.className = "tag"; tag.textContent = b.id + (b.kind === "long" ? " 长" : "") + (b.zh?.trim() ? " ✓" : "");
     el.appendChild(tag);
     if (selected.includes(b.id) && mergeFrom == null) {
       const w = b.box[2] - b.box[0], h = b.box[3] - b.box[1];
@@ -354,6 +363,9 @@ function redoOnce() {
 function syncSide() {
   const p = primary();
   $("boxText").value = p ? p.text : "";
+  $("boxZh").value = p?.zh || "";
+  $("boxText").disabled = $("boxZh").disabled = !p;
+  $("pageMeta").textContent = `${pageIndex + 1}/${pagesMeta.length}  ${pageState.name}  ${pageState.boxes.length} 框`;
   $("kindBubble").className = p && p.kind !== "long" ? "" : "ghost";
   $("kindLong").className = p && p.kind === "long" ? "" : "ghost";
   $("toolSelect").className = tool === "select" ? "" : "ghost";
@@ -373,7 +385,59 @@ $("boxText").addEventListener("input", () => {
   p.text = $("boxText").value; p.locked = true;
 });
 
+$("boxZh").addEventListener("input", () => {
+  const p = primary(); if (!p) return;
+  pushUndo("text", "zh-" + p.id);
+  p.zh = $("boxZh").value;
+  p.locked = true;
+  drawBoxes();
+});
+
+// 仅导入位置和文字，不读取稿件中的路径、模型或联网设置。
+function proofBoxes(sheet, width, height) {
+  if (sheet?.width !== width || sheet?.height !== height)
+    throw Error("校对稿尺寸不符或缺少尺寸，请选择对应的原图和新版校对稿。");
+  if (!Array.isArray(sheet.regions) || !sheet.regions.length) throw Error("本页没有校对区域。");
+  function bounds(b) {
+    if (!Array.isArray(b) || b.length !== 4 || !b.every(Number.isInteger)
+        || b[0] < 0 || b[1] < 0 || b[0] >= b[2] || b[1] >= b[3] || b[2] > width || b[3] > height)
+      throw Error("校对稿中的坐标无效。");
+    return b.slice();
+  }
+  return sheet.regions.map((row, i) => {
+    const box = bounds(row.box);
+    const members = row.member_boxes?.length ? row.member_boxes.map(bounds) : [box.slice()];
+    if (members.some(m => m[0]<box[0] || m[1]<box[1] || m[2]>box[2] || m[3]>box[3]))
+      throw Error("擦字区域超出文字框。");
+    if (typeof row.source !== "string" || (row.translation != null && typeof row.translation !== "string"))
+      throw Error("校对稿中的文字无效。");
+    return { id:i+1, box, member_boxes:members, text:row.source, zh:row.translation || "",
+             locked:true, kind:row.kind === "long" ? "long" : "bubble" };
+  });
+}
+$("proofFile").addEventListener("change", async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const current = pageState;
+  try {
+    const data = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+    if (current !== pageState) return;
+    const sheet = data.pages?.length === 1 ? data.pages[0] : data.pages?.[pageIndex];
+    const boxes = proofBoxes(sheet, current.width, current.height);
+    if (sheet.name !== current.name && !confirm("文件名不同，请确认是同一页原图。要替换当前文字框吗？")) return;
+    pushUndo("proof");
+    current.boxes = boxes;
+    selected = [boxes[0].id]; mergeFrom = null;
+    drawBoxes(); syncSide();
+    $("proofStatus").textContent = `已导入 ${boxes.length} 框。✓ 表示直接使用译文，清空后可重新翻译。可撤回。`;
+  } catch (err) {
+    $("proofStatus").textContent = "导入失败，已保留原框。" + err.message;
+  }
+});
+
 function mergeTwo(a, b) {
+  if ((a.zh?.trim() || b.zh?.trim()) && !confirm("合并会清除这两个框的中文译文，继续吗？")) return;
   pushUndo("merge");
   const box = [
     Math.min(a.box[0], b.box[0]), Math.min(a.box[1], b.box[1]),
