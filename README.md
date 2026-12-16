@@ -9,9 +9,9 @@
 
 ## Windows 桌面版
 
-下载 [Windows desktop 构建](https://github.com/shuxuanliang95-create/BalloonTranslator/actions/workflows/windows-desktop.yml) 中的 **BalloonTranslator-Windows-x64**，解压后双击 `BalloonTranslator.exe`。桌面版内置 Python 和 OCR，自动检测本机 Ollama，优先选择 `hy-mt2-7b`。拖入漫画后可以一键翻译，也可以先手动校对。详见 [桌面版使用说明](WINDOWS.md)。
+从 [Windows desktop 成功构建的 Artifacts](https://github.com/shuxuanliang95-create/BalloonTranslator/actions/workflows/windows-desktop.yml) 下载 **BalloonTranslator-Offline-Windows-x64** 完整包，解压后双击 `BalloonTranslator.exe`。内置 OCR、Hy-MT2 1.8B、CPU 翻译引擎和 OpenCV 擦字，支持离线运行。保留同级 AI 文件夹。
 
-桌面版默认用 OpenCV 擦字。需要 LaMa 或第三方接口时，可按下方步骤使用源码版。
+**BalloonTranslator-Windows-x64** 小包可在窗口中下载翻译模型。两个版本均支持切换到你本机的 Ollama 7B。使用方法见 [Windows 使用说明](WINDOWS.md)。
 
 ## 快速开始：安装与使用
 

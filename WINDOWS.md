@@ -1,15 +1,23 @@
-# BalloonTranslator 漫画翻译桌面版
+# BalloonTranslator Windows 桌面版
 
-适用于 Windows 10 / 11 x64，使用 Microsoft Edge WebView2。解压整个压缩包，双击 **BalloonTranslator.exe**。单文件程序首次启动需要几秒钟解压运行环境。无需安装 Python，也无需运行批处理文件。
+Windows 10 / 11 x64，建议 8 GB 以上内存。运行时需要系统的 Microsoft Edge WebView2 和 Microsoft Visual C++ x64 运行库。使用 CPU 即可，无需安装 Python、Ollama 或显卡驱动。
 
-1. 在本机启动 Ollama，软件会优先选中已有的 `hy-mt2-7b`。如果先开了翻译软件，等 Ollama 运行后点「重新检测」。
-2. 拖入一张图片或整本 ZIP / CBZ / 7Z，点击「一键翻译」。想调整识别文字和框的位置时选「先校对文字框」，确认后再翻译。
-3. 完成后点「打开本次结果文件夹」。单页保存图片，多页保存 ZIP。校对报告包含识别文字和译文，请谨慎分享。
+## 离线完整版（推荐）
 
-普通对白采用半粗体，短促的强烈反问和感叹会加粗。细长气泡使用竖排，其他气泡以横排为主。横排尽量保留完整的数字和标点，竖排两位半角数字在同一格并排显示。字号随文字框自动调整。
+下载 **BalloonTranslator-Offline-Windows-x64.zip**，右键选择「全部解压」，打开解压后的文件夹，双击 **BalloonTranslator.exe**。请保持同级的 AI 文件夹和模型文件不动。解压后不需要联网下载模型。
 
-默认保存目录为 `%LOCALAPPDATA%\BalloonTranslator\Results`，退出后结果仍然保留。中途关闭窗口会停止尚未完成的任务。若启动出错，请查看 `%LOCALAPPDATA%\BalloonTranslator\desktop.log`，并检查 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)。
+## 小包
 
-软件使用随包 OCR 模型、本机 Ollama 接口和 OpenCV 擦字。请使用本地模型。桌面包没有附带 Ollama、翻译模型、PyTorch 或 LaMa。需要 LaMa 或第三方 API 时可继续使用源码版。
+下载 **BalloonTranslator-Windows-x64.zip** 后解压运行。如果没有本地翻译模型，点击「下载内置模型」，等候下载约 1.13 GB 并校验。首次下载使用 Hugging Face，失败时尝试 hf-mirror.com。模型保存到 `%LOCALAPPDATA%\BalloonTranslator\AI`，下次可直接离线使用。两个版本的主程序相同。
 
-此构建未经过代码签名。请确认下载来源与构建记录。相关字体和 OCR 模型授权说明见 notices 目录。
+## 使用方法
+
+1. 选择「Hy-MT2 1.8B · 内置离线」。若本机 Ollama 已有 hy-mt2-7b，软件默认优先选中它，也可手动切回内置模型。
+2. 拖入一张图片或整本 ZIP / CBZ / 7Z。点「一键翻译」即可自动识别、翻译和排版。首次加载翻译模型可能要等一会儿。想先修改识别文字和位置时，选「先校对文字框」。
+3. 翻译完成后，点「打开本次结果文件夹」。单页保存图片，多页保存 ZIP。校对报告包含原文和译文，请谨慎分享。
+
+输出目录为 `%LOCALAPPDATA%\BalloonTranslator\Results`。关闭窗口会停止未完成的任务并关闭内置推理进程，已保存的结果不受影响。模型只在首次使用时加载，内置引擎仅监听本机。OCR、翻译和 OpenCV 擦字都可以离线运行。未附带 LaMa、PyTorch 和 7B 模型。
+
+如果提示模型缺失，请确认解压后存在 `AI\Hy-MT2-1.8B-Q4_K_M.gguf`。如果引擎启动失败，请检查内存和 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。如果窗口打不开，请检查 [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) 和 `%LOCALAPPDATA%\BalloonTranslator\desktop.log`。
+
+此构建未经过代码签名。请核对来源。随附 [腾讯 Hy-MT2 1.8B Q4_K_M](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF) 及 [llama.cpp CPU b13335](https://github.com/ggml-org/llama.cpp/releases/tag/b13335) 的许可说明，详见 notices。

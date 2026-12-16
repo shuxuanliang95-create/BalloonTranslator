@@ -37,9 +37,30 @@ def desktop_app(work, results, ticket):
     import app
     from flask import abort, jsonify, redirect, request, send_file
 
+    from local_engine import LocalEngine, ENDPOINT
+    engine = LocalEngine(results.parent)
     app.WORK = work
     server = app.APP
     server.config["DESKTOP"] = True
+    server.config["LOCAL_ENGINE"] = engine
+
+    @server.get("/desktop/engine")
+    def engine_status():
+        return jsonify(**engine.status(), endpoint=ENDPOINT)
+
+    @server.post("/desktop/download")
+    def install_model():
+        engine.start_download()
+        return jsonify(**engine.status())
+
+    @server.post("/desktop/prepare")
+    def prepare_model():
+        try:
+            engine.prepare()
+            return jsonify(ok=True)
+        except (RuntimeError, ValueError, OSError) as error:
+            return jsonify(ok=False, error=str(error)), 503
+
     server.config["SAVE_RESULT"] = lambda *args: save_result(results, *args)
 
     @server.before_request
@@ -88,9 +109,20 @@ def smoke_test(server):
 
     image = Image.new("RGB", (600, 300), "white")
     ImageDraw.Draw(image).text((50, 40), "こんにちは世界", font=app.font_for(60), fill="black")
-    if not any(item.get("text") for item in app.run_ocr(image)):
+    detected = app.run_ocr(image)
+    if not any(item.get("text") for item in detected):
         raise RuntimeError("OCR returned no text")
-    if not app.draw_chinese(image, [45, 40, 500, 130], "你好，世界！"):
+    text = "你好，世界！"
+    if "--offline-test" in sys.argv:
+        from local_engine import ENDPOINT, MODEL
+        translations, _, errors = app.chunked_translate(ENDPOINT, "", MODEL, detected, 120, 128)
+        if errors or not translations:
+            raise RuntimeError(f"Offline translation failed: {errors}")
+        text = next(iter(translations.values()))
+        if not any("一" <= c <= "鿿" for c in text) or "こんにちは" in text:
+            raise RuntimeError(f"Unexpected offline output: {text}")
+        logging.warning("Offline OCR and translation test passed: %s", text)
+    if not app.draw_chinese(image, [45, 40, 500, 130], text):
         raise RuntimeError("Could not typeset test page")
     import requests
     with requests.Session() as session:
@@ -134,6 +166,7 @@ def main(base, smoke):
             if smoke and not loaded.is_set():
                 raise RuntimeError("WebView2 did not load the desktop page")
         finally:
+            app.config["LOCAL_ENGINE"].close()
             server.shutdown()
             server.server_close()
 

@@ -612,6 +612,11 @@ def _is_ollama_endpoint(endpoint):
 
 def call_chat(endpoint,key,model,prompt,timeout,maxout):
     endpoint=(endpoint or "").strip()
+    if endpoint.startswith("local://"):
+        from local_engine import ENDPOINT
+        if endpoint != ENDPOINT or not APP.config.get("LOCAL_ENGINE"):
+            raise RuntimeError("此翻译引擎仅在桌面版可用")
+        return APP.config["LOCAL_ENGINE"].chat(prompt, timeout, maxout)
     if _is_ollama_endpoint(endpoint):
         r=requests.post(endpoint.rstrip("/"),headers={"Content-Type":"application/json"},json={
             "model":model,

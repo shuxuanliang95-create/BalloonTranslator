@@ -29,3 +29,12 @@ Desktop.ini
 # Local manga files, reports and model downloads
 /work/
 /models/
+
+# Windows bundle
+/runtime/
+/dist/
+/build/
+*.gguf
+/BalloonTranslator.ico
+/BalloonTranslator.spec
+/notices/LICENSE-LLVM-OpenMP.txt
