@@ -183,7 +183,7 @@ function onDown(e) {
   if (e.button !== 0) return;
   try { $("stage").setPointerCapture(e.pointerId); } catch (err) {}
   const p = toImg(e);
-  if (tool === "draw" || tool === "block") { drag = { type: "draw", x: p.x, y: p.y }; return; }
+  if (tool === "draw" || tool === "block" || tool === "balloon") { drag = { type: "draw", x: p.x, y: p.y }; return; }
   const box = hitBox(p);
   if (box) {
     if (mergeFrom != null) {
@@ -252,7 +252,7 @@ function onMove(e) {
     const b = pageState.boxes.find((x) => x.id === drag.id); if (!b) return;
     b.box = clip(resize(drag.orig, drag.handle, p.x - drag.x, p.y - drag.y));
     const [l,t,r,u] = b.box;
-    b.member_boxes = drag.members?.length > 1
+    b.member_boxes = drag.members?.length && (drag.members.length > 1 || drag.members[0].some((v,i) => v !== drag.orig[i]))
       ? drag.members.map(m => [Math.max(m[0],l),Math.max(m[1],t),Math.min(m[2],r),Math.min(m[3],u)])
           .filter(m => m[2]>m[0] && m[3]>m[1]) : [b.box.slice()];
     if (!b.member_boxes.length) b.member_boxes = [b.box.slice()];
@@ -264,10 +264,11 @@ function onUp() {
   if (drag && drag.type === "draw" && drag.cur) {
     const b = clip(drag.cur);
     if (b[2] - b[0] >= 12 && b[3] - b[1] >= 12) {
-      if (tool === "block") {
+      if (tool === "block" || tool === "balloon") {
+        const kind = tool === "balloon" ? "bubble" : "long";
         drag = null;
         tool = "select";
-        mergeBlock(b);
+        mergeBlock(b, kind);
         drawBoxes(); syncSide();
         return;
       }
@@ -337,7 +338,8 @@ function syncHist() {
   const mb = $("mergeBtn"); if (mb) mb.className = mergeFrom != null ? "" : "ghost";
   const h = $("mergeHint");
   if (!h) return;
-  if (tool === "block") h.textContent = "拖动鼠标框住整段竖排文字，松开后将框内各列从右到左合为一段。Esc 取消。";
+  if (tool === "balloon") h.textContent = "拖动框住同一气泡内的几列字。选框可以留出空白给中文放大，请避开气泡边线。Esc 取消。";
+  else if (tool === "block") h.textContent = "拖动鼠标框住整段竖排文字，松开后将框内各列从右到左合为一段。Esc 取消。";
   else if (mergeFrom == null) h.textContent = "右键拖动移动画面；滚轮以光标为中心缩放；先点框再点合并再点第二个框。Ctrl+Z 撤回。";
   else if (mergeFrom < 0) h.textContent = "合并：先点第一个框，再点第二个框。Esc 取消。";
   else h.textContent = "已选 #" + mergeFrom + "，再点另一个框完成合并。Esc 取消。";
@@ -378,8 +380,9 @@ function syncSide() {
   $("kindLong").className = p && p.kind === "long" ? "" : "ghost";
   $("toolSelect").className = tool === "select" ? "" : "ghost";
   $("toolDraw").className = tool === "draw" ? "" : "ghost";
+  $("toolBalloon").className = tool === "balloon" ? "" : "ghost";
   $("toolBlock").className = tool === "block" ? "" : "ghost";
-  $("stage").classList.toggle("draw", tool === "draw" || tool === "block");
+  $("stage").classList.toggle("draw", tool === "draw" || tool === "block" || tool === "balloon");
   syncHist();
 }
 function setTool(t) { tool = t; if (t !== "select") mergeFrom = null; syncSide(); }
@@ -456,9 +459,9 @@ $("proofFile").addEventListener("change", async e => {
   }
 });
 
-function mergeBlock(rect) {
-  const rows = pageState.boxes.filter(({box:[l,t,r,b]}) =>
-    (l+r)/2 >= rect[0] && (l+r)/2 <= rect[2] && (t+b)/2 >= rect[1] && (t+b)/2 <= rect[3]);
+function mergeBlock(rect, kind = "long") {
+  const rows = pageState.boxes.filter(({box:[l,t,r,b],kind:prior}) =>
+    (kind === "long" || prior !== "long") && (l+r)/2 >= rect[0] && (l+r)/2 <= rect[2] && (t+b)/2 >= rect[1] && (t+b)/2 <= rect[3]);
   if (rows.length < 2) {
     $("proofStatus").textContent = "请框住至少两个已有文字框的中心。";
     return;
@@ -468,12 +471,14 @@ function mergeBlock(rect) {
   rows.sort((a,b) => (b.box[0]+b.box[2])-(a.box[0]+a.box[2]));
   const members = rows.flatMap(row => row.member_boxes || [row.box]);
   const box = rect.map((v,i) => (i<2 ? Math.min : Math.max)(v,...rows.map(row=>row.box[i])));
-  const text = rows.map(row=>row.text.trim()).filter(Boolean).join("\n");
+  const text = rows.map(row=>row.text.trim()).filter(Boolean).join(kind === "long" ? "\n" : "");
   const id = Math.min(...rows.map(row=>row.id));
   pageState.boxes = pageState.boxes.filter(row=>!rows.includes(row));
-  pageState.boxes.push({id, box, text, kind:"long", member_boxes:members, locked:true});
+  pageState.boxes.push({id, box, text, kind, member_boxes:members, locked:true});
   selected = [id];
-  $("proofStatus").textContent = `已将 ${rows.length} 个文字框合并为一段，按行横排。可撤回。`;
+  $("proofStatus").textContent = kind === "bubble"
+    ? `已将 ${rows.length} 个文字框合并为一个气泡，字号按可用空间调整。可撤回。`
+    : `已将 ${rows.length} 个文字框合并为一段，按行横排。可撤回。`;
 }
 
 function mergeTwo(a, b) {

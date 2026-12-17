@@ -10,6 +10,7 @@ from manga_inpaint import inpaint as ai_inpaint, is_ready as ai_inpaint_ready
 import numpy as np
 import cv2
 from ppocr_manga import PPOMangaOCR
+from bubble_layout import dialogue_candidates, prepare_balloons
 
 try:
     import py7zr
@@ -498,7 +499,8 @@ def run_ocr(img,boxes=None,progress=None):
     """v11: one dedicated manga OCR model does both detection and recognition."""
     engine=get_pp_ocr()
     if boxes is None:
-        return merge_sentence_items(img, engine.ocr_page(img,progress=progress))
+        rows = engine.ocr_page(img,progress=progress)
+        return merge_sentence_items(img, dialogue_candidates(img, rows))
     # When caller already has detector boxes, recognize those boxes only.
     items=[]; total=len(boxes)
     for idx,b in enumerate(boxes,1):
@@ -1006,20 +1008,24 @@ def draw_item_chinese(img, item, text):
     x1, y1, x2, y2 = box
     w, h = x2 - x1, y2 - y1
     paragraph = item.get("type") == "body_para"
-    vertical = not paragraph and (item.get("type") == "body" or h >= w * 1.85)
+    members = item.get("member_boxes") or [box]
+    column_text = sum((d-b) >= 1.45*(c-a) for a,b,c,d in members) > len(members)/2
+    vertical = not paragraph and (item.get("type") == "body" or h >= w * 1.85 or
+                                  (column_text and h >= w * 1.2))
     if not paragraph:
         text = re.sub(r"\s+", " ", text)
-    pad = max(1, round(min(w, h) * (0.027 if paragraph else 0.06)))
+    pad = max(1, round(min(w, h) * (0.027 if paragraph else 0.035)))
     draw = ImageDraw.Draw(img)
     # 短促的感叹、反问沿用漫画的重字效果，正文保持普通字重。
     bold = (not paragraph and _use_bold(img, box)) or (
         not paragraph and len(text) <= 20 and bool(re.search(r"[!?！？]{2,}$", text))
     )
+    weight = 650 if paragraph else (760 if column_text and not bold else None)
     low, high = 10, min(32 if paragraph else _fs(48), w, h)
     best = None
     while low <= high:
         size = (low + high) // 2
-        font = font_for(size, bold, weight=650 if paragraph else None)
+        font = font_for(size, bold, weight=weight)
         layout = _layout_lines(draw, text, font, w-2*pad, h-2*pad, vertical, paragraph)
         if layout:
             best = font, layout
@@ -1028,7 +1034,7 @@ def draw_item_chinese(img, item, text):
             high = size - 1
     if best is None and pad > 1:
         # 最小字号仍溢出时，先缩小内边距，保持描边和框外像素不变。
-        font = font_for(10, bold, weight=650 if paragraph else None)
+        font = font_for(10, bold, weight=weight)
         for pad in range(pad-1, 0, -1):
             layout = _layout_lines(draw, text, font, w-2*pad, h-2*pad, vertical, paragraph)
             if layout:
@@ -1039,7 +1045,6 @@ def draw_item_chinese(img, item, text):
     font, layout = best
     # 框移动或缩放后，旧成员框可能超出新边界。仅在当前框内修复和绘制。
     region = img.crop(box)
-    members = item.get("member_boxes") or [box]
     local = [(a-x1, b-y1, c-x1, d-y1) for a,b,c,d in members]
     _erase_text_boxes(region, normalize_boxes(local, w, h), mode="panel" if paragraph else "bubble")
     draw = ImageDraw.Draw(region)
@@ -1049,6 +1054,7 @@ def draw_item_chinese(img, item, text):
     for x, y, line in layout:
         _draw_styled_text(draw, (x+pad, y+pad), line, font, *style)
     img.paste(region, (x1, y1))
+    item["font_size"] = font.size
     return True
 
 
@@ -1369,7 +1375,7 @@ def build_translation_layout(img, items):
     auto = _merge_body_clusters(img, [x for x in items if not x.get("locked")])
     long_text = [x for x in auto if x.get("kind") == "long"]
     bubbles = _cluster_text_boxes(img, [x for x in auto if x.get("kind") != "long"])
-    return order_manga_items(layout_from_manual(img, manual) + long_text + bubbles)
+    return order_manga_items(prepare_balloons(img, layout_from_manual(img, manual) + long_text + bubbles))
 
 
 def auto_kind(img, box):
@@ -1742,6 +1748,7 @@ def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,
                     output=_encode_output_image(img,name) if drawn else raw_bytes
                     regions=[{"id":x["id"],"box":x["box"],"source":x.get("text",""),
                               "kind":x.get("kind","bubble"),"member_boxes":x.get("member_boxes") or [x["box"]],
+                              "font_size":x.get("font_size"),
                               "manual":bool(x.get("zh") and not x.get("machine_model")),
                               "machine_model":x.get("machine_model") if x.get("zh") else (model_label if x["id"] in trans else None),
                               "translation":trans.get(x["id"]),"drawn":x["id"] in drawn}
@@ -1896,6 +1903,7 @@ def run_review_ocr(sid):
                     'kind':it.get('kind') or auto_kind(img,box),'locked':False,
                     'member_boxes':members
                 })
+            boxes = prepare_balloons(img, boxes)
             page['boxes']=boxes; page['width'],page['height']=img.size
             st['completed']=i+1
             st['message']=f'第 {i+1}/{st["total"]} OCR 完成：{page["name"]}，{len(boxes)} 个文字区域。请人工确认。'
@@ -1994,13 +2002,17 @@ def api_review_recognize(sid,idx):
     box=data.get('box')
     if not isinstance(box,(list,tuple)) or len(box)!=4: return jsonify(ok=False,error='缺少 box'),400
     img=Image.open(st['pages'][idx]['path']).convert('RGB')
-    if data.get("kind") == "long":
+    if data.get("kind") in ("long", "bubble"):
         members = normalize_boxes(data.get("member_boxes") or [], *img.size)
-        if len(members) > 1:
+        if len(members) == 1:
+            box = members[0]
+        elif len(members) > 1:
             crops = [img.crop(clip_box(b,*img.size,pad=3)) for b in members]
             texts = get_pp_ocr().recognize_many(crops)
             rows = [{"box":b,"text":s} for b,s in zip(members,texts)]
-            return jsonify(ok=True,text=_column_text(_vertical_order(rows)))
+            ordered = _vertical_order(rows)
+            text = _column_text(ordered) if data["kind"] == "long" else "".join(q["text"] for q in ordered)
+            return jsonify(ok=True,text=text)
     x1,y1,x2,y2=map(int,box)
     pad=2
     cb=(max(0,x1-pad),max(0,y1-pad),min(img.width,x2+pad),min(img.height,y2+pad))
