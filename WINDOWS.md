@@ -41,3 +41,9 @@ Windows 10 / 11 x64，建议 8 GB 以上内存。运行时需要系统的 Micros
 如果提示模型缺失，请确认解压后存在 `AI\Hy-MT2-1.8B-Q4_K_M.gguf`。如果引擎启动失败，请检查内存和 [VC++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。如果窗口打不开，请检查 [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) 和 `%LOCALAPPDATA%\BalloonTranslator\desktop.log`。
 
 此构建未经过代码签名。请核对来源。随附 [腾讯 Hy-MT2 1.8B Q4_K_M](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF) 及 [llama.cpp CPU b13335](https://github.com/ggml-org/llama.cpp/releases/tag/b13335) 的许可说明，详见 notices。
+
+### 整段翻译与长文横排
+
+遇到浅色纸面上的密集日文竖栏，桌面版会尝试自动合并为一个「长对白」框。内部保留各列位置用于识字和擦字，按右列到左列、同一列从上到下的顺序送翻。每段 1200 字符以内一次翻译，更长时在接近上限处优先按句末拆分，最后仍在同一个框横排。
+
+如果仍有多个框，点「先校对文字框」→「框选合并长文」，拖动鼠标框住整段文字，松开后即可查看合并结果。合并已有译文的框会提示确认，可撤回。旧版合并顺序有误的页面建议用日文原图重新识别。长文会忽略原来每列的硬换行，按中文横排宽度换行。浅色纸面使用加深的黑字、固定行距和无白边样式。

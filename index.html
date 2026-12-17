@@ -48,6 +48,7 @@
       <div class="toolbar">
         <button type="button" id="toolSelect" onclick="setTool('select')">选择 V</button>
         <button type="button" id="toolDraw" class="ghost" onclick="setTool('draw')">画框 N</button>
+        <button type="button" class="ghost" id="toolBlock" onclick="setTool('block')">框选合并长文</button>
         <button type="button" class="ghost" id="mergeBtn" onclick="mergeSelected()">合并 M</button>
         <button type="button" class="ghost" onclick="deleteSelected()">删除</button>
         <button type="button" class="ghost" id="undoBtn" onclick="undoOnce()" disabled>撤回</button>
@@ -71,7 +72,7 @@
             <button type="button" id="kindBubble" onclick="setKind('bubble')">气泡</button>
             <button type="button" id="kindLong" class="ghost" onclick="setKind('long')">长对白</button>
           </div>
-          <div class="hint" style="margin:6px 0">气泡沿用原来的竖/横排；拉成大框或标成长对白后，内部用横排中文。</div>
+          <div class="hint" style="margin:6px 0">长对白会按行横排。多列原文可用「框选合并长文」一次圈选。</div>
           <label for="boxText">原文</label>
           <textarea id="boxText" placeholder="选择文字框后可修改原文"></textarea>
           <label for="boxZh">中文译文</label>

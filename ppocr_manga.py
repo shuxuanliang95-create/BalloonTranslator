@@ -97,10 +97,11 @@ class PPOMangaOCR:
         boxes.sort(key=lambda b:(b[1],b[0]))
         return boxes
 
-    def _recognize_once(self, crop, variant='orig'):
+    @staticmethod
+    def _prepare_crop(crop, variant='orig'):
         c=np.asarray(crop.convert("RGB"))
         if c.size==0:
-            return "", 0.0
+            raise ValueError("识别区域为空")
         if variant == 'gray':
             g=cv2.cvtColor(c,cv2.COLOR_RGB2GRAY)
             c=np.repeat(g[...,None],3,axis=2)
@@ -117,13 +118,20 @@ class PPOMangaOCR:
         target_w=max(16,min(1024,natural_w))
         c_inp=cv2.resize(c,(target_w,48),interpolation=cv2.INTER_CUBIC).astype(np.float32)/255.0
         c_inp=((c_inp-0.5)/0.5).transpose((2,0,1))[None,...]
-        logits=self.rec_sess.run(None,{self.rec_input:c_inp})[0]
-        logits=np.asarray(logits)
-        if logits.ndim==3:
-            logits=logits[0]
-        # CTC greedy + 平均 top-1 概率，供多路识别择优。
-        z=logits-logits.max(axis=-1,keepdims=True)
-        prob=np.exp(z); prob=prob/prob.sum(axis=-1,keepdims=True)
+        return c_inp
+
+    def _recognize_once(self, crop, variant='orig'):
+        c_inp = self._prepare_crop(crop,variant)
+        logits = np.asarray(self.rec_sess.run(None,{self.rec_input:c_inp})[0])
+        return self._decode(logits[0] if logits.ndim==3 else logits)
+
+    def _decode(self, logits):
+        # PP-OCR 导出的 ONNX 已含 softmax。二次归一化会把可靠读数也判作低置信度。
+        if logits.min() >= 0 and np.allclose(logits.sum(axis=-1), 1, atol=.001):
+            prob = logits
+        else:
+            z=logits-logits.max(axis=-1,keepdims=True)
+            prob=np.exp(z); prob=prob/prob.sum(axis=-1,keepdims=True)
         idx=np.argmax(logits,axis=-1)
         confs=[]
         out=[]; prev=0
@@ -155,7 +163,10 @@ class PPOMangaOCR:
 
     def recognize(self, pil_crop):
         c=pil_crop.convert('RGB')
-        text,conf=self._recognize_once(c,'orig')
+        return self._choose(c, self._recognize_once(c,'orig'))
+
+    def _choose(self, c, prediction):
+        text,conf=prediction
         candidates=[(text,conf,'orig')]
         if self._ocr_suspicious(text,conf,c.size):
             for v in ('gray','clahe'):
@@ -169,21 +180,46 @@ class PPOMangaOCR:
         candidates.sort(key=lambda q:(q[1],len(q[0])>0), reverse=True)
         return candidates[0][0] if candidates else ''
 
-    def ocr_page(self,pil_img,progress=None):
-        boxes=self.detect(pil_img)
-        items=[]
-        total=len(boxes)
-        for i,b in enumerate(boxes,1):
-            x1,y1,x2,y2=b
-            # 给识别器留一点抗锯齿/字符边缘上下文。
-            pad=max(3,min(7,int(min(max(1,x2-x1),max(1,y2-y1))*0.05)))
-            cb=(max(0,x1-pad),max(0,y1-pad),min(pil_img.width,x2+pad),min(pil_img.height,y2+pad))
+    def recognize_many(self, crops):
+        """等宽输入最多四列一起识别，不改变纵横比，不拼接字符。"""
+        predictions = [None] * len(crops)
+        groups = {}
+        for i,crop in enumerate(crops):
+            w,h = sorted(crop.size)
+            natural = max(16,min(1024, round(48*h/max(1,w))))
+            groups.setdefault(natural, []).append(i)
+        for indexes in groups.values():
+            for start in range(0,len(indexes),4):
+                group = indexes[start:start+4]
+                if len(group) < 2:
+                    continue
+                try:
+                    inputs = np.concatenate([self._prepare_crop(crops[i]) for i in group])
+                    output = self.rec_sess.run(None, {self.rec_input:inputs})[0]
+                    if output.ndim == 3 and len(output) == len(group):
+                        for i, row in zip(group, output):
+                            predictions[i] = self._decode(row)
+                    del output
+                except Exception:
+                    # 静态 batch 的替代模型仍使用逐列识别。
+                    continue
+        for crop, prediction in zip(crops, predictions):
             try:
-                text=self.recognize(pil_img.crop(cb)).strip()
-            except Exception as e:
-                text=f"[OCR失败: {e}]"
-            # Drop completely blank detections, keep explicit OCR errors for diagnostics.
-            if text or text.startswith("[OCR失败"):
-                items.append({"id":i,"box":[x1,y1,x2,y2],"text":text})
-            if progress: progress(i,total)
+                yield self._choose(crop, prediction) if prediction else self.recognize(crop)
+            except Exception as exc:
+                yield f"[OCR失败: {exc}]"
+
+    def ocr_page(self,pil_img,progress=None):
+        boxes = self.detect(pil_img)
+        crops = []
+        for x1,y1,x2,y2 in boxes:
+            pad = max(3,min(7,round(min(x2-x1,y2-y1)*.05)))
+            crops.append(pil_img.crop((max(0,x1-pad),max(0,y1-pad),
+                                      min(pil_img.width,x2+pad),min(pil_img.height,y2+pad))))
+        items = []
+        for i,(box,text) in enumerate(zip(boxes,self.recognize_many(crops)),1):
+            if text.strip():
+                items.append({"id":i,"box":list(box),"text":text.strip()})
+            if progress:
+                progress(i,len(boxes))
         return items

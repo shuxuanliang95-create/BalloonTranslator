@@ -183,7 +183,7 @@ function onDown(e) {
   if (e.button !== 0) return;
   try { $("stage").setPointerCapture(e.pointerId); } catch (err) {}
   const p = toImg(e);
-  if (tool === "draw") { drag = { type: "draw", x: p.x, y: p.y }; return; }
+  if (tool === "draw" || tool === "block") { drag = { type: "draw", x: p.x, y: p.y }; return; }
   const box = hitBox(p);
   if (box) {
     if (mergeFrom != null) {
@@ -264,6 +264,13 @@ function onUp() {
   if (drag && drag.type === "draw" && drag.cur) {
     const b = clip(drag.cur);
     if (b[2] - b[0] >= 12 && b[3] - b[1] >= 12) {
+      if (tool === "block") {
+        drag = null;
+        tool = "select";
+        mergeBlock(b);
+        drawBoxes(); syncSide();
+        return;
+      }
       pushUndo("draw");
       const id = (pageState.boxes.reduce((m, x) => Math.max(m, x.id), 0) || 0) + 1;
       const kind = autoKind(b);
@@ -330,7 +337,8 @@ function syncHist() {
   const mb = $("mergeBtn"); if (mb) mb.className = mergeFrom != null ? "" : "ghost";
   const h = $("mergeHint");
   if (!h) return;
-  if (mergeFrom == null) h.textContent = "右键拖动移动画面；滚轮以光标为中心缩放；先点框再点合并再点第二个框。Ctrl+Z 撤回。";
+  if (tool === "block") h.textContent = "拖动鼠标框住整段竖排文字，松开后将框内各列从右到左合为一段。Esc 取消。";
+  else if (mergeFrom == null) h.textContent = "右键拖动移动画面；滚轮以光标为中心缩放；先点框再点合并再点第二个框。Ctrl+Z 撤回。";
   else if (mergeFrom < 0) h.textContent = "合并：先点第一个框，再点第二个框。Esc 取消。";
   else h.textContent = "已选 #" + mergeFrom + "，再点另一个框完成合并。Esc 取消。";
 }
@@ -370,10 +378,11 @@ function syncSide() {
   $("kindLong").className = p && p.kind === "long" ? "" : "ghost";
   $("toolSelect").className = tool === "select" ? "" : "ghost";
   $("toolDraw").className = tool === "draw" ? "" : "ghost";
-  $("stage").classList.toggle("draw", tool === "draw");
+  $("toolBlock").className = tool === "block" ? "" : "ghost";
+  $("stage").classList.toggle("draw", tool === "draw" || tool === "block");
   syncHist();
 }
-function setTool(t) { tool = t; if (t === "draw") mergeFrom = null; syncSide(); }
+function setTool(t) { tool = t; if (t !== "select") mergeFrom = null; syncSide(); }
 function setKind(k) {
   const p = primary(); if (!p) return;
   pushUndo("kind");
@@ -447,6 +456,26 @@ $("proofFile").addEventListener("change", async e => {
   }
 });
 
+function mergeBlock(rect) {
+  const rows = pageState.boxes.filter(({box:[l,t,r,b]}) =>
+    (l+r)/2 >= rect[0] && (l+r)/2 <= rect[2] && (t+b)/2 >= rect[1] && (t+b)/2 <= rect[3]);
+  if (rows.length < 2) {
+    $("proofStatus").textContent = "请框住至少两个已有文字框的中心。";
+    return;
+  }
+  if (rows.some(r => r.zh?.trim()) && !confirm("将合并的框已有中文。清空这些框的译文并整段重译吗？可撤回。")) return;
+  pushUndo("block");
+  rows.sort((a,b) => (b.box[0]+b.box[2])-(a.box[0]+a.box[2]));
+  const members = rows.flatMap(row => row.member_boxes || [row.box]);
+  const box = rect.map((v,i) => (i<2 ? Math.min : Math.max)(v,...rows.map(row=>row.box[i])));
+  const text = rows.map(row=>row.text.trim()).filter(Boolean).join("\n");
+  const id = Math.min(...rows.map(row=>row.id));
+  pageState.boxes = pageState.boxes.filter(row=>!rows.includes(row));
+  pageState.boxes.push({id, box, text, kind:"long", member_boxes:members, locked:true});
+  selected = [id];
+  $("proofStatus").textContent = `已将 ${rows.length} 个文字框合并为一段，按行横排。可撤回。`;
+}
+
 function mergeTwo(a, b) {
   if ((a.zh?.trim() || b.zh?.trim()) && !confirm("合并会清除这两个框的中文译文，继续吗？")) return;
   pushUndo("merge");
@@ -454,8 +483,14 @@ function mergeTwo(a, b) {
     Math.min(a.box[0], b.box[0]), Math.min(a.box[1], b.box[1]),
     Math.max(a.box[2], b.box[2]), Math.max(a.box[3], b.box[3]),
   ];
-  const members = [a, b].flatMap((x) => x.member_boxes || [x.box]);
-  const text = [a, b].map((x) => (x.text || "").trim()).filter(Boolean).join("\n");
+  const pair = [a,b];
+  if (Math.max(a.box[0],b.box[0]) >= Math.min(a.box[2],b.box[2])) {
+    pair.sort((x,y) => y.box[0]-x.box[0]);
+  } else {
+    pair.sort((x,y) => x.box[1]-y.box[1]);
+  }
+  const members = pair.flatMap((x) => x.member_boxes || [x.box]);
+  const text = pair.map((x) => (x.text || "").trim()).filter(Boolean).join("\n");
   const id = Math.min(a.id, b.id);
   const kind = a.kind === "long" && b.kind === "long" ? "long" : autoKind(box);
   pageState.boxes = pageState.boxes.filter((x) => x.id !== a.id && x.id !== b.id);
@@ -475,16 +510,16 @@ function deleteSelected() {
   pageState.boxes = pageState.boxes.filter((b) => !selected.includes(b.id));
   selected = []; drawBoxes(); syncSide();
 }
-async function recognizeBox(box) {
+async function recognizeBox(box, item = null) {
   const r = await fetch(`/api/review_recognize/${sessionId}/${pageIndex}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ box }),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ box, kind:item?.kind, member_boxes:item?.member_boxes }),
   });
   const d = await r.json();
   return d.text || "";
 }
 async function recognizeSelected() {
   const p = primary(); if (!p) return;
-  setSource(p, await recognizeBox(p.box)); syncSide();
+  setSource(p, await recognizeBox(p.box, p)); syncSide();
 }
 async function savePage(confirmed, index = pageIndex, boxes = pageState.boxes) {
   if (!sessionId) throw Error("请先完成 OCR");
@@ -534,7 +569,7 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); redoOnce(); return; }
-  if (e.key === "Escape") { mergeFrom = null; drawBoxes(); syncSide(); return; }
+  if (e.key === "Escape") { drag = null; tool = "select"; mergeFrom = null; drawBoxes(); syncSide(); return; }
   if (typing) return;
   if (e.key === "v") setTool("select");
   if (e.key === "n") setTool("draw");

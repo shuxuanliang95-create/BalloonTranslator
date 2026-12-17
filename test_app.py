@@ -23,7 +23,7 @@ class TranslationTests(unittest.TestCase):
         self.assertFalse(failures)
 
     def test_missing_part_and_invalid_translation_are_not_drawn(self):
-        items = [{"id": 1, "type": "body_para", "text": "a\nb\nc\nd"}, {"id": 2, "text": "二"}]
+        items = [{"id": 1, "type": "body_para", "text": "a"*900+"。\n"+"b"*500}, {"id": 2, "text": "二"}]
         response = '[{"id":"1_1","zh":"第一段"},{"id":2,"zh":null}]'
         with patch.object(app, "call_chat", return_value=(response, {})):
             result, _, failures = app.chunked_translate("https://example.org", "", "", items, 1, 50)
@@ -207,3 +207,69 @@ class ProofreadingTests(unittest.TestCase):
         self.assertEqual(chat.call_count, 1)
         self.assertEqual(got, {1:"手动译文",2:"自动译文"})
         self.assertFalse(errors)
+
+
+class LongPanelTests(unittest.TestCase):
+    def setUp(self):
+        self.image = Image.new("RGB", (1000,1450), (201,195,193))
+        self.columns = [dict(id=i+1,box=[900-26*i,800+i%4,918-26*i,940+((i*71)%460)],
+                             text=f"第{i}列的测试句子。") for i in range(32)]
+
+    def test_one_unit_in_reading_order(self):
+        other = dict(id=33,box=[100,70,145,165],text="上方")
+        grouped = app._merge_body_clusters(self.image, [other]+self.columns[::-1])
+        self.assertEqual(len(grouped), 2)
+        block = next(x for x in grouped if x.get("kind") == "long")
+        self.assertEqual(block["text"].splitlines(), [r["text"] for r in self.columns])
+        self.assertEqual(len(block["member_boxes"]), 32)
+        confirmed = app.layout_from_manual(self.image, [block])
+        self.assertEqual(len(app.build_translation_units(confirmed)), 1)
+        with patch.object(app, "call_chat", return_value=("译文",{})) as chat:
+            result,_,errors = app.chunked_translate("http://localhost:11434/api/chat","","",confirmed,2,1000)
+        chat.assert_called_once()
+        self.assertFalse(errors)
+        self.assertEqual(result[block["id"]],"译文")
+
+    def test_figure_divider_and_locked_columns(self):
+        draw = ImageDraw.Draw(self.image)
+        draw.line((896,790,896,1400),fill="black",width=2)
+        groups = app._find_body_clusters(self.image, self.columns)
+        self.assertEqual(len(groups),1)
+        self.assertEqual(len(groups[0]),31)
+        self.assertFalse(app._find_body_clusters(self.image, self.columns[:4]))
+        self.assertFalse(app._find_body_clusters(self.image, [dict(r,locked=True) for r in self.columns]))
+        self.assertFalse(app._find_body_clusters(Image.new("RGB",self.image.size,"#202020"),self.columns))
+
+    def test_split_column_is_read_from_top(self):
+        parts = [{"box":[37,110,54,150],"text":"下。"},{"box":[35,20,53,108],"text":"上"},
+                 {"box":[62,20,80,150],"text":"右。"}]
+        self.assertEqual(app._column_text(app._vertical_order(parts)), "右。\n上下。")
+
+    def test_reflow_and_weight(self):
+        text = "第一行。\n第二行。\n\n第三行。\n" * 40
+        with patch.object(app, "_draw_styled_text", wraps=app._draw_styled_text) as draw:
+            self.assertTrue(app.draw_chinese(self.image,[90,800,925,1420],text,"body_para"))
+        positions = [(90+call.args[1][0],800+call.args[1][1]) for call in draw.call_args_list]
+        self.assertGreaterEqual(draw.call_args_list[0].args[3].size,20)
+        self.assertGreater(max(x for x,y in positions),850)
+        self.assertLess(len(set(y for x,y in positions)),24)
+        self.assertTrue(all(90<=x<925 and 800<=y<1420 for x,y in positions))
+        self.assertEqual("".join(call.args[2] for call in draw.call_args_list),text.replace("\n",""))
+
+    def test_paper_removes_edges_without_changing_surroundings(self):
+        draw = ImageDraw.Draw(self.image)
+        boxes = [c["box"] for c in self.columns]
+        draw.rectangle((2,120,60,135),fill="black")
+        reference = self.image.copy()
+        for x,y,r,b in boxes:
+            draw.rectangle((x-2,y-2,r+1,b+1),fill="black")
+        app._erase_text_boxes(self.image,boxes,mode="panel")
+        self.assertIsNone(ImageChops.difference(self.image,reference).getbbox())
+
+    def test_probabilities_not_normalized_twice(self):
+        engine = app.PPOMangaOCR.__new__(app.PPOMangaOCR)
+        engine.vocab = ["","字","文"]
+        values = app.np.array([[.01,.98,.01],[.01,.98,.01],[.01,.01,.98]])
+        text,confidence=engine._decode(values)
+        self.assertEqual(text, "字文")
+        self.assertAlmostEqual(confidence,.98)

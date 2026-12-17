@@ -485,7 +485,7 @@ def merge_sentence_items(img, items):
         tall = box[3] - box[1] > (box[2] - box[0]) * 1.1
         columns = sum(y2-y1 > 1.4*(x2-x1) for x1,y1,x2,y2 in (q["box"] for q in g))
         if tall or columns > len(g)/2:
-            g = sorted(g, key=lambda q: (-(q["box"][0] + q["box"][2]) / 2, q["box"][1]))
+            g = _vertical_order(g)
         else:
             g = sorted(g, key=lambda q: (q["box"][1], q["box"][0]))
         text = "".join(str(q.get("text") or "").strip() for q in g if str(q.get("text") or "").strip())
@@ -689,7 +689,7 @@ def call_chat(endpoint,key,model,prompt,timeout,maxout):
         raise ValueError("译文被截断，请提高 Max output tokens 或减少批量大小")
     return choice["message"]["content"],data.get("usage",{})
 
-def font_for(size, bold=False):
+def font_for(size, bold=False, *, weight=None):
     """优先使用随包可变字体，确保不同 Windows 电脑的字号和字重一致。"""
     root = Path(__file__).resolve().parent
     bundled = [root / "NotoSansSC.ttf", root / "fonts" / "NotoSansSC.ttf"]
@@ -713,7 +713,7 @@ def font_for(size, bold=False):
                     try:
                         axes=font.get_variation_axes()
                         if len(axes)==1 and axes[0]["name"]==b"Weight":
-                            font.set_variation_by_axes([850 if bold else 600])
+                            font.set_variation_by_axes([weight or (850 if bold else 600)])
                     except (AttributeError, OSError, ValueError):
                         pass
                 return font
@@ -784,6 +784,28 @@ def _safe_ai_inpaint(region, mask):
             return region,'failed:'+str(e)
 
 
+def _restore_plain_paper(img, mask):
+    """从邻近无字纸面估计底色，避免密排文字互相污染修补区域。"""
+    rgb = np.asarray(img.convert("RGB"))
+    background = rgb[mask == 0]
+    if not background.size:
+        return False
+    paper = np.median(background, axis=0)
+    close = np.max(np.abs(rgb.astype(np.float32) - paper), axis=2) < 19
+    if np.mean(close) < .62 or np.mean(close[mask == 0]) < .90:
+        return False
+    clean = (close & (mask == 0)).astype(np.float32)
+    # 同步平滑颜色与权重，保留浅灰纸张的亮度渐变。没有可采样邻居时退回纸面中值。
+    def smooth(a):
+        return cv2.GaussianBlur(a, (0,0), sigmaX=max(5,min(15,img.width*.012)))
+    weight = smooth(clean)
+    fill = smooth(rgb * clean[:,:,None]) / np.maximum(weight[:,:,None], 1e-5)
+    fill[weight < .01] = paper
+    fixed = Image.fromarray(np.clip(np.rint(fill),0,255).astype(np.uint8))
+    img.paste(fixed, (0,0), Image.fromarray(mask))
+    return True
+
+
 def _erase_text_boxes(img, boxes, mode='bubble'):
     """把多个 OCR 原文框合成一个局部 mask，并交给本地 Manga LaMa AI 擦除。"""
     if not boxes:
@@ -796,6 +818,23 @@ def _erase_text_boxes(img, boxes, mode='bubble'):
     x1=max(0,x1); y1=max(0,y1); x2=min(img.width,x2); y2=min(img.height,y2)
     if x2<=x1 or y2<=y1:
         return
+    if mode == "panel" and (len(boxes) >= 4 or (len(boxes) == 1 and img.width > img.height)):
+        # 灰底纸面上只修复文字附近的深色笔画。给每列留出少量余量，避免残留列首、列尾。
+        gray = np.asarray(img.convert("L"))
+        paper = float(np.percentile(gray, 80))
+        if paper >= 150:
+            zone = np.zeros(gray.shape, dtype=np.uint8)
+            for b in boxes:
+                a,t,c,d = clip_box(b, *img.size, pad=max(4, min(9, round((b[2]-b[0])*.42))))
+                zone[t:d,a:c] = 255
+            zone[gray > paper-32] = 0
+            if np.any(zone):
+                mask = cv2.dilate(zone, cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(5,5)))
+                if _restore_plain_paper(img, mask):
+                    return
+                fixed, _ = _safe_ai_inpaint(img, mask)
+                img.paste(fixed, (0,0), Image.fromarray(mask))
+            return
     mask=np.zeros((y2-y1,x2-x1),dtype=np.uint8)
     for b in boxes:
         bx1=max(x1,int(b[0])); by1=max(y1,int(b[1])); bx2=min(x2,int(b[2])); by2=min(y2,int(b[3]))
@@ -864,8 +903,61 @@ def _stroke_width(size):
     return max(1, min(5, round(size * 0.05)))
 
 
+def _body_layout(text, font, width, height):
+    """整段逐行排满。句末标点不另起一行，非末行适度分配剩余字距。"""
+    text = re.sub(r"(?<=[a-zA-Z0-9])[ \t]*\n\s*(?=[a-zA-Z0-9])", " ", text)
+    text = re.sub(r"\s*\n\s*", "", text.strip())
+    text = re.sub(r"(?<=[^\x00-\x7f])[ \t]+(?=[^\x00-\x7f])", "", text)
+    # 用引号、数字及其小数点作为不可拆的最小单元。
+    tokens = re.findall(r'[“「『（《【]*(?:[a-zA-Z0-9]+(?:[.．][0-9]+)*|——|.)[。！？、，：；…」』”）》】!?]*', text)
+    if not tokens:
+        return None
+    sizes = {}
+    def advance(token):
+        if token not in sizes:
+            sizes[token] = font.getlength(token)
+        return sizes[token]
+    side = max(1, round(font.size*.09))
+    max_width = width-2*side
+    indent = 2*font.size if max_width >= 15*font.size and len(text)>45 else 0
+    lines = []
+    line, used = [], indent
+    for token in tokens:
+        for word in ([token] if advance(token) <= max_width else token):
+            amount = advance(word)
+            if used+amount > max_width:
+                if not line or amount > max_width:
+                    return None
+                lines.append((line, used))
+                line, used = [], 0
+            line.append(word)
+            used += amount
+    if line:
+        lines.append((line,used))
+    # 统一基线，不让某一行的标点或数字改变下一行的位置。
+    _,top,_,bottom = font.getbbox("国，。！（）")
+    pitch = round(font.size*1.38)
+    total = (len(lines)-1)*pitch + bottom-top
+    if total > height:
+        return None
+    y = (height-total)//2-top
+    layout = []
+    for index,(words,used) in enumerate(lines):
+        x = side + (indent if index == 0 else 0)
+        space = 0
+        if len(words)>1 and index<len(lines)-1:
+            space = min(font.size*.12, (max_width-used)/(len(words)-1))
+        for word in words:
+            layout.append((round(x),y,word))
+            x += advance(word) + space
+        y += pitch
+    return layout
+
+
 def _layout_lines(draw, text, font, width, height, vertical, paragraph):
     """返回相对绘制位置，所有测量均包含描边和字体偏移。"""
+    if paragraph:
+        return _body_layout(text, font, width, height)
     sw = _stroke_width(font.size)
     gap = max(1, font.size // 12)
     if vertical:
@@ -917,17 +1009,17 @@ def draw_item_chinese(img, item, text):
     vertical = not paragraph and (item.get("type") == "body" or h >= w * 1.85)
     if not paragraph:
         text = re.sub(r"\s+", " ", text)
-    pad = max(1, round(min(w, h) * (0.035 if paragraph else 0.06)))
+    pad = max(1, round(min(w, h) * (0.027 if paragraph else 0.06)))
     draw = ImageDraw.Draw(img)
     # 短促的感叹、反问沿用漫画的重字效果，正文保持普通字重。
-    bold = _use_bold(img, box) or (
+    bold = (not paragraph and _use_bold(img, box)) or (
         not paragraph and len(text) <= 20 and bool(re.search(r"[!?！？]{2,}$", text))
     )
-    low, high = 10, min(_fs(32 if paragraph else 48), w, h)
+    low, high = 10, min(32 if paragraph else _fs(48), w, h)
     best = None
     while low <= high:
         size = (low + high) // 2
-        font = font_for(size, bold)
+        font = font_for(size, bold, weight=650 if paragraph else None)
         layout = _layout_lines(draw, text, font, w-2*pad, h-2*pad, vertical, paragraph)
         if layout:
             best = font, layout
@@ -936,7 +1028,7 @@ def draw_item_chinese(img, item, text):
             high = size - 1
     if best is None and pad > 1:
         # 最小字号仍溢出时，先缩小内边距，保持描边和框外像素不变。
-        font = font_for(10, bold)
+        font = font_for(10, bold, weight=650 if paragraph else None)
         for pad in range(pad-1, 0, -1):
             layout = _layout_lines(draw, text, font, w-2*pad, h-2*pad, vertical, paragraph)
             if layout:
@@ -952,6 +1044,8 @@ def draw_item_chinese(img, item, text):
     _erase_text_boxes(region, normalize_boxes(local, w, h), mode="panel" if paragraph else "bubble")
     draw = ImageDraw.Draw(region)
     style = _text_style_params(region, (0, 0, w, h), font.size)
+    if paragraph and _light_panel_ratio(region, (0,0,w,h)) > .75:
+        style = ((9,9,10), None, 0)
     for x, y, line in layout:
         _draw_styled_text(draw, (x+pad, y+pad), line, font, *style)
     img.paste(region, (x1, y1))
@@ -1165,76 +1259,117 @@ def _cluster_text_boxes(img, items):
     return order_manga_items(out)
 
 def _find_body_clusters(img, items):
-    """只把真正的“密集正文列”识别成 body_para：至少 4 个高瘦 OCR 栏，纵向高度接近且横向跨度明显。"""
-    cand=[]
-    H,W=img.height,img.width
-    for it in items:
-        b=it['box']; bw,bh=_box_dims(b)
-        if not (bh>=max(90,int(H*0.16)) and bw<=max(70,int(W*0.09)) and bh>bw*1.8):
+    """在同一片浅色纸面内寻找列首对齐、间距接近的竖排文字。允许末栏很短。"""
+    candidates = []
+    for item in items:
+        box = item["box"]
+        width, height = _box_dims(box)
+        if item.get("locked") or item.get("kind") == "long" or item.get("zh"):
             continue
-        # 文字栏之间必须处于较亮区域；人物衣服上的竖纹通常无法满足。
-        if _local_light_ratio(img,b,3)<0.45: continue
-        cand.append(it)
-    if len(cand)<4:return []
-    cand=sorted(cand,key=lambda q: -((q['box'][0]+q['box'][2])/2))
-    used=set(); clusters=[]
-    for i,seed in enumerate(cand):
-        if id(seed) in used: continue
-        g=[seed]
-        sx1,sy1,sx2,sy2=seed['box']
-        for j in range(i+1,len(cand)):
-            q=cand[j]
-            if id(q) in used: continue
-            bx1,by1,bx2,by2=q['box']
-            ov=max(0,min(sy2,by2)-max(sy1,by1))/max(1,min(sy2-sy1,by2-by1))
-            center_gap=abs(((sx1+sx2)/2)-((bx1+bx2)/2))
-            if ov>=0.50 and center_gap<=max(80,int(W*0.12)):
-                g.append(q)
-                sx1=min(sx1,bx1); sx2=max(sx2,bx2); sy1=min(sy1,by1); sy2=max(sy2,by2)
-        if len(g)>=4:
-            span=sx2-sx1; height=sy2-sy1
-            if span>=W*0.15 and height>=H*0.20 and span<=W*0.62:
-                clusters.append(g)
-                used.update(id(q) for q in g)
-    return clusters
+        if not (width <= img.width * .065 and height >= max(3 * width, img.height * .035)):
+            continue
+        if _local_light_ratio(img, box, 3) >= .42:
+            candidates.append(item)
+
+    # 与相邻的上一列比较。整组中心会随着加入新列向左移动，不能用于判断下一列。
+    runs = []
+    for item in sorted(candidates, key=lambda q: -sum(q["box"][::2])):
+        box = item["box"]
+        left, top, right, bottom = box
+        width = right - left
+        for run in reversed(runs):
+            prev = run[-1]["box"]
+            w = prev[2] - prev[0]
+            if not (.53 <= width / max(1, w) <= 1.9):
+                continue
+            if not (-.25 * min(width,w) <= prev[0]-right <= 1.12 * max(width,w)):
+                continue
+            if abs(top-run[0]["box"][1]) > max(6, .95*max(width,w)):
+                continue
+            if _dark_separator_between(img, box, prev) or not _gap_is_light(img, box, prev):
+                continue
+            run.append(item)
+            break
+        else:
+            runs.append([item])
+
+    groups = []
+    for run in runs:
+        if len(run) < 5:
+            continue
+        boxes = [item["box"] for item in run]
+        span = boxes[0][2] - boxes[-1][0]
+        heights = [b[3]-b[1] for b in boxes]
+        if span < img.width*.15 or max(heights) < img.height*.16:
+            continue
+        if np.median(heights) < 5 * np.median([b[2]-b[0] for b in boxes]):
+            continue
+        block = (boxes[-1][0], min(b[1] for b in boxes), boxes[0][2], max(b[3] for b in boxes))
+        if _local_light_ratio(img, block, 0) < .62:
+            continue
+        # 不覆盖段落下方插图或另一个不属于本组的气泡。
+        members = {id(q) for q in run}
+        if any(id(q) not in members and box_iou(block, q["box"]) > 0 for q in items):
+            continue
+        groups.append(run)
+    return groups
 
 
-def _merge_body_clusters(img, clustered):
-    """把正文列群合成一个可翻译的段落项，但保留原成员框供 AI 擦字。"""
-    if not clustered:return clustered
-    body_clusters=_find_body_clusters(img,clustered)
-    if not body_clusters:return clustered
-    chosen=set(id(q) for g in body_clusters for q in g)
-    out=[q for q in clustered if id(q) not in chosen]
-    next_id=max([int(x.get('id',0)) for x in clustered if str(x.get('id','')).isdigit()] or [0])+1
-    for g in body_clusters:
-        g=sorted(g,key=lambda q:-((q['box'][0]+q['box'][2])/2))
-        x1=min(q['box'][0] for q in g); y1=min(q['box'][1] for q in g)
-        x2=max(q['box'][2] for q in g); y2=max(q['box'][3] for q in g)
-        pad_x=max(16,int(img.width*0.02)); pad_y=max(12,int(img.height*0.014))
-        # 正文面板不能跨过页面黑色格线太多；限制在成员框附近。
-        box=[max(0,x1-pad_x),max(0,y1-pad_y),min(img.width,x2+pad_x),min(img.height,y2+pad_y)]
-        text='\n'.join(str(q.get('text','')).strip() for q in g if str(q.get('text','')).strip())
-        out.append({'id':next_id,'box':box,'text':text,'type':'body_para',
-                    'member_ids':[q['id'] for q in g], 'member_boxes':[m for q in g for m in q.get('member_boxes') or [q['box']]],
-                    'layout':'horizontal_paragraph'})
-        next_id+=1
+def _vertical_order(rows):
+    """按列中心聚合同栏的断行，再从右向左、从上向下排列。"""
+    groups = []
+    for item in sorted(rows, key=lambda q: -sum(q["box"][::2])):
+        b = item["box"]
+        if groups:
+            prev = groups[-1][0]["box"]
+            if abs(sum(b[::2])-sum(prev[::2])) <= min(b[2]-b[0],prev[2]-prev[0]):
+                groups[-1].append(item)
+                continue
+        groups.append([item])
+    return [q for group in groups for q in sorted(group,key=lambda r:r["box"][1])]
+
+
+def _column_text(items):
+    """竖排从右向左，跨栏的句子直接衔接，句末或引号处才换行。"""
+    parts = []
+    for item in items:
+        value = item.get("text", "").strip()
+        if value.startswith("[OCR失败"):
+            return "[OCR失败: 正文中有未能识别的文字列，请重识别本框]"
+        if not value:
+            continue
+        if not parts or parts[-1].endswith(tuple("。？！?!」』）)")) or value[0] in "「『（":
+            parts.append(value)
+        else:
+            parts[-1] += value
+    return "\n".join(parts)
+
+
+def _merge_body_clusters(img, items):
+    groups = _find_body_clusters(img, items)
+    if not groups:
+        return items
+    taken = {id(q) for group in groups for q in group}
+    out = [q for q in items if id(q) not in taken]
+    for group in groups:
+        boxes = [q["box"] for q in group]
+        box = [fn(b[axis] for b in boxes) for axis,fn in enumerate((min,min,max,max))]
+        out.append(dict(id=min(q["id"] for q in group), box=box, text=_column_text(group),
+                        kind="long", type="body_para", layout="horizontal_paragraph",
+                        member_ids=[q["id"] for q in group],
+                        member_boxes=[m for q in group for m in q.get("member_boxes") or [q["box"]]]))
     return order_manga_items(out)
 
 
 def build_translation_layout(img, items):
-    """v12.4：在 v12.3 基础上进一步收紧气泡区域合并，防止相邻气泡/两句话被一个大框包住。
-    1) 绝不再根据“白色连通背景”生成巨型气泡框；
-    2) 先用 OCR 框之间的距离/方向/连接带做保守聚类；
-    3) 只有真正满足“多条高瘦正文栏”的区域才合成 body_para；
-    4) 所有擦字仍只使用 member_boxes，绝不擦掉整块人物/背景。
-    手动锁定的框跳过自动拆分/合并。
-    """
-    if not items:return []
-    if all(x.get('locked') for x in items):
-        return layout_from_manual(img, items)
-    clustered=_cluster_text_boxes(img,items)
-    return _merge_body_clusters(img,clustered)
+    """先找整段正文，再对其余气泡进行小范围聚类，手工框保持原样。"""
+    if not items:
+        return []
+    manual = [x for x in items if x.get("locked")]
+    auto = _merge_body_clusters(img, [x for x in items if not x.get("locked")])
+    long_text = [x for x in auto if x.get("kind") == "long"]
+    bubbles = _cluster_text_boxes(img, [x for x in auto if x.get("kind") != "long"])
+    return order_manga_items(layout_from_manual(img, manual) + long_text + bubbles)
 
 
 def auto_kind(img, box):
@@ -1271,17 +1406,19 @@ def layout_from_manual(img, items):
 
 
 
-def _split_body_para_item(item, max_chars=260, max_members=3):
-    lines=[x.strip() for x in str(item.get('text','')).splitlines() if x.strip()]
-    if not lines:return []
-    mids=list(item.get('member_ids') or [])
-    chunks=[]; cur=[]; cur_chars=0
-    for idx,line in enumerate(lines):
-        add=len(line)
-        if cur and (len(cur)>=max_members or cur_chars+add>max_chars):
-            chunks.append(cur); cur=[]; cur_chars=0
-        cur.append((mids[idx] if idx<len(mids) else None,line)); cur_chars+=add
-    if cur:chunks.append(cur)
+def _split_body_para_item(item, max_chars=1200):
+    """一整块优先一次翻译。仅超长文本按自然段或句末切分，最终仍写入同一框。"""
+    text = str(item.get("text") or "").strip()
+    if not text:
+        return []
+    chunks = []
+    while len(text) > max_chars:
+        breaks = list(re.finditer(r"[。！？!?][」』）]?|\n", text[:max_chars]))
+        cut = breaks[-1].end() if breaks and breaks[-1].end() >= max_chars//2 else max_chars
+        chunks.append([(None, text[:cut].strip())])
+        text = text[cut:].lstrip()
+    if text:
+        chunks.append([(None, text)])
     return chunks
 
 
@@ -1313,7 +1450,7 @@ def _translate_unit_batch(endpoint,key,model,units,timeout,maxout,terms=None):
         base=str(u0.get("text","")).strip()
         if u0.get('type')=='body_para_segment':
             prompt=(
-                "下面是同一段日文正文中连续的多个竖排栏。OCR 可能有少量错字、漏字或连字，请结合上下文修正明显识别错误，再把它们理解为一个连续中文正文段落，按原来的阅读顺序准确翻译。不要逐栏生硬直译，不要凭空扩写。只输出简体中文正文，不要解释，不要加标题，不要输出日文。\n\n"
+                "将以下日文正文完整翻译为简体中文。原文已按阅读顺序排列，请结合上下文衔接跨行的句子，保留对白、叙述和自然分段。不要省略或概括，只输出译文。\n\n"
                 + base
             )
         else:
@@ -1746,19 +1883,22 @@ def run_review_ocr(sid):
             st['current']=i+1; st['current_name']=page['name']; st['current_status']='OCR'
             st['message']=f'第 {i+1}/{st["total"]}：OCR 识别…'
             img=Image.open(page['path']).convert('RGB')
-            items=run_ocr(img)
+            items=_merge_body_clusters(img, run_ocr(img))
             boxes=[]
             for it in items:
                 members=[_review_bounds(img, list(map(int,m))) for m in it.get('member_boxes') or [it['box']]]
                 box=[fn(m[axis] for m in members) for axis,fn in enumerate((min,min,max,max))]
+                if it.get('kind') == 'long':
+                    # 留出少量干净背景，修补识别框外的笔画边缘。
+                    box=list(clip_box(box, *img.size, pad=max(3, round(img.width*.006))))
                 boxes.append({
                     'id':it['id'],'box':box,'text':str(it.get('text') or ''),
-                    'kind':auto_kind(img,box),'locked':False,
+                    'kind':it.get('kind') or auto_kind(img,box),'locked':False,
                     'member_boxes':members
                 })
             page['boxes']=boxes; page['width'],page['height']=img.size
             st['completed']=i+1
-            st['message']=f'第 {i+1}/{st["total"]} OCR 完成：{page["name"]}，{len(boxes)} 个原始框。请人工确认。'
+            st['message']=f'第 {i+1}/{st["total"]} OCR 完成：{page["name"]}，{len(boxes)} 个文字区域。请人工确认。'
         st['status']='review'; st['current_status']='人工框选'
         st['message']='OCR 完成。请拖动/缩放/删除/新增/合并框，改文字后锁定，再开始翻译。锁定框不会再被自动拆分或合并。'
     except Exception as e:
@@ -1854,6 +1994,13 @@ def api_review_recognize(sid,idx):
     box=data.get('box')
     if not isinstance(box,(list,tuple)) or len(box)!=4: return jsonify(ok=False,error='缺少 box'),400
     img=Image.open(st['pages'][idx]['path']).convert('RGB')
+    if data.get("kind") == "long":
+        members = normalize_boxes(data.get("member_boxes") or [], *img.size)
+        if len(members) > 1:
+            crops = [img.crop(clip_box(b,*img.size,pad=3)) for b in members]
+            texts = get_pp_ocr().recognize_many(crops)
+            rows = [{"box":b,"text":s} for b,s in zip(members,texts)]
+            return jsonify(ok=True,text=_column_text(_vertical_order(rows)))
     x1,y1,x2,y2=map(int,box)
     pad=2
     cb=(max(0,x1-pad),max(0,y1-pad),min(img.width,x2+pad),min(img.height,y2+pad))
