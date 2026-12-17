@@ -52,7 +52,7 @@ async function startReview(auto = false) {
     sessionId = d.session_id;
     pagesMeta = Array.from({ length: d.total }, (_, i) => ({ i, confirmed: false }));
     while (!await pollReview(auto)) await new Promise(resolve => setTimeout(resolve, 700));
-    if (auto) await translateLocked(true);
+    if (auto) return await translateLocked(true);
   } catch (e) {
     $("ocrstatus").textContent = "失败：" + e.message;
   } finally { $("ocrbtn").disabled = false; }
@@ -379,16 +379,26 @@ function setKind(k) {
   pushUndo("kind");
   p.kind = k; p.locked = true; drawBoxes(); syncSide();
 }
+function setSource(p, source) {
+  if (p.text !== source && p.machine_model) {
+    p.zh = "";
+    p.machine_model = null;
+    if (primary() === p) $("boxZh").value = "";
+    drawBoxes();
+  }
+  p.text = source;
+}
 $("boxText").addEventListener("input", () => {
   const p = primary(); if (!p) return;
   pushUndo("text", p.id);
-  p.text = $("boxText").value; p.locked = true;
+  setSource(p, $("boxText").value); p.locked = true;
 });
 
 $("boxZh").addEventListener("input", () => {
   const p = primary(); if (!p) return;
   pushUndo("text", "zh-" + p.id);
   p.zh = $("boxZh").value;
+  p.machine_model = null;
   p.locked = true;
   drawBoxes();
 });
@@ -412,6 +422,7 @@ function proofBoxes(sheet, width, height) {
     if (typeof row.source !== "string" || (row.translation != null && typeof row.translation !== "string"))
       throw Error("校对稿中的文字无效。");
     return { id:i+1, box, member_boxes:members, text:row.source, zh:row.translation || "",
+             machine_model:row.machine_model || (row.manual === false ? "import" : null),
              locked:true, kind:row.kind === "long" ? "long" : "bubble" };
   });
 }
@@ -473,7 +484,7 @@ async function recognizeBox(box) {
 }
 async function recognizeSelected() {
   const p = primary(); if (!p) return;
-  p.text = await recognizeBox(p.box); syncSide();
+  setSource(p, await recognizeBox(p.box)); syncSide();
 }
 async function savePage(confirmed, index = pageIndex, boxes = pageState.boxes) {
   if (!sessionId) throw Error("请先完成 OCR");
@@ -515,7 +526,8 @@ function prevPage() { return switchPage(pageIndex - 1); }
 function nextPage() { return switchPage(pageIndex + 1); }
 
 window.addEventListener("keydown", (e) => {
-  const typing = ["INPUT", "TEXTAREA"].includes((e.target || {}).tagName);
+  if ($("termDialog")?.open || $("editorWrap").inert || $("editorWrap").style.display === "none") return;
+  const typing = ["INPUT", "TEXTAREA", "SELECT"].includes((e.target || {}).tagName);
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
     e.preventDefault();
     if (e.shiftKey) redoOnce(); else undoOnce();
@@ -560,7 +572,7 @@ async function translateLocked(auto = false) {
     const r = await fetch("/api/review_translate/" + sessionId, { method: "POST", body: fd });
     const d = await r.json();
     if (!r.ok || !d.ok) throw Error(d.error || "创建任务失败");
-    currentTask = d.task_id; lastCompleted = 0; await pollBatch();
+    currentTask = d.task_id; lastCompleted = 0; return await pollBatch();
   } catch (e) {
     $("status").textContent = "失败：" + e.message; $("translatebtn").disabled = false;
   }
@@ -595,7 +607,7 @@ async function pollBatch() {
       }
       $("download").href = d.download; $("download").style.display = "inline-block";
       $("download").textContent = "下载完成的 ZIP / CBZ";
-      $("translatebtn").disabled = false; currentTask = null; return;
+      $("translatebtn").disabled = false; currentTask = null; return d;
     }
     if (d.status === "error") throw Error(d.error || d.message || "批量任务失败");
     await new Promise(resolve => setTimeout(resolve, 800));

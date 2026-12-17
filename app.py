@@ -633,7 +633,7 @@ def call_chat(endpoint,key,model,prompt,timeout,maxout):
             raise RuntimeError("此翻译引擎仅在桌面版可用")
         return APP.config["LOCAL_ENGINE"].chat(prompt, timeout, maxout)
     if _is_ollama_endpoint(endpoint):
-        r=requests.post(endpoint.rstrip("/"),headers={"Content-Type":"application/json"},json={
+        payload={
             "model":model,
             "messages":[{"role":"user","content":prompt}],
             "stream":False,
@@ -645,15 +645,24 @@ def call_chat(endpoint,key,model,prompt,timeout,maxout):
                 "repeat_penalty":1.05,
                 "num_predict":int(maxout),
             },
-        },timeout=timeout)
-        if r.status_code>=400:
-            raise RuntimeError(f"Ollama HTTP {r.status_code}: {r.text[:1600]}")
+        }
+        if APP.config.get("DESKTOP"):
+            from desktop_local import ollama_base
+            if endpoint != ollama_base() + "/api/chat":
+                raise ValueError("请使用本机 Ollama。")
+            with requests.Session() as http:
+                http.trust_env = False
+                r = http.post(endpoint, json=payload, timeout=(5, timeout), allow_redirects=False)
+        else:
+            r = requests.post(endpoint.rstrip("/"), json=payload, timeout=timeout)
+        if r.status_code != 200:
+            raise RuntimeError(f"Ollama HTTP {r.status_code}，请检查模型名称和可用内存。")
         data=r.json()
         if data.get("done_reason") == "length":
             raise ValueError("译文被截断，请提高 Max output tokens")
         content=((data.get("message") or {}).get("content") or "").strip()
         if not content:
-            raise RuntimeError(f"Ollama 未返回文本：{r.text[:800]}")
+            raise RuntimeError("Ollama 未返回文本，请确认选中了翻译模型。")
         pcount=int(data.get("prompt_eval_count") or 0)
         ccount=int(data.get("eval_count") or 0)
         return content,{"prompt_tokens":pcount,"completion_tokens":ccount,"total_tokens":pcount+ccount}
@@ -972,7 +981,7 @@ def _render_translations(img, items, translations, failures):
                 break
         else:
             # 横跨网点、人物和留白的大型特效字，不宜用气泡擦字器处理。
-            if not item.get("zh") and r-x >= img.width*0.23 and r-x >= 2*(b-y):
+            if (not item.get("zh") or item.get("machine_model")) and r-x >= img.width*0.23 and r-x >= 2*(b-y):
                 gray = np.asarray(img.crop((x,y,r,b)).convert("L"))
                 if gray.size and np.mean(gray < 145) > 0.36 and np.mean(gray > 210) > 0.12:
                     failures.append({"kind":"possible_effect", "ids":[item["id"]],
@@ -1295,7 +1304,7 @@ def build_translation_units(items):
     return units
 
 
-def _translate_unit_batch(endpoint,key,model,units,timeout,maxout):
+def _translate_unit_batch(endpoint,key,model,units,timeout,maxout,terms=None):
     if _is_ollama_endpoint(endpoint):
         # Hy-MT2 官方翻译任务格式：只输出译文，不要求 ID/JSON。
         if len(units) != 1:
@@ -1313,6 +1322,14 @@ def _translate_unit_batch(endpoint,key,model,units,timeout,maxout):
                 "翻译要自然、简洁，符合日漫对白语气；保留人名、语气、标点和拟声词。\n\n"
                 + base
             )
+        if terms:
+            if base in terms:
+                return {u0["id"]:terms[base]}, {}
+            matches = sorted((k for k in terms if k in base), key=len, reverse=True)
+            if matches:
+                instructions = "\n".join(f"{k} 翻译为 {terms[k]}" for k in matches[:12])
+                style = "正文" if u0.get("type") == "body_para_segment" else "对白"
+                prompt = f"{instructions}\n\n请将以下日语漫画{style}翻译为简体中文，保留说话语气，只输出译文。\n\n{base}"
         content,usage=call_chat(endpoint,key,model,prompt,timeout,maxout)
         zh=str(content or "").strip()
         zh=re.sub(r"^```(?:text)?\s*|\s*```$","",zh,flags=re.I).strip()
@@ -1339,7 +1356,12 @@ def _translate_unit_batch(endpoint,key,model,units,timeout,maxout):
             out[ids[zid]]=zh
     return out,u
 
-def chunked_translate(endpoint,key,model,items,timeout,maxout,batch_size=4):
+class TranslationCache(dict):
+    """A single job owns each cache, including its model and terminology."""
+    hits = 0
+
+
+def chunked_translate(endpoint,key,model,items,timeout,maxout,batch_size=4,terms=None,cache=None):
     """v11：云端可小批量；Ollama+Hy-MT2 单条调用，按官方译文格式解析。"""
     overrides = {x["id"]:x["zh"].strip() for x in items if (x.get("zh") or "").strip()}
     items = [x for x in items if x["id"] not in overrides]
@@ -1353,7 +1375,17 @@ def chunked_translate(endpoint,key,model,items,timeout,maxout,batch_size=4):
     for i in range(0,len(units),max(1,int(batch_size))):
         batch=units[i:i+max(1,int(batch_size))]
         try:
-            got,u=_translate_unit_batch(endpoint,key,model,batch,timeout,maxout)
+            # 单条本地推理没有跨句上下文。缓存只在本次任务中共享，不写入磁盘。
+            unit = batch[0]
+            token = (unit["type"], unit["text"].strip()) if cache is not None and _is_ollama_endpoint(endpoint) else None
+            if token and token in cache:
+                got, u = {unit["id"]:cache[token]}, {}
+                if isinstance(cache, TranslationCache):
+                    cache.hits += 1
+            else:
+                got,u=_translate_unit_batch(endpoint,key,model,batch,timeout,maxout,terms)
+                if token and got.get(unit["id"]):
+                    cache[token] = got[unit["id"]]
             for k,v in (u or {}).items():
                 if k in usage:
                     usage[k]+=int(v or 0)
@@ -1419,15 +1451,11 @@ def api_ocr_status():
 
 @APP.get("/api/ollama_status")
 def api_ollama_status():
+    from desktop_local import discover_ollama, ollama_base
     try:
-        r=requests.get("http://127.0.0.1:11434/api/tags",timeout=5)
-        if r.status_code>=400:
-            return jsonify(ok=False,error=f"Ollama HTTP {r.status_code}"),502
-        models=[m.get("name") for m in r.json().get("models",[]) if isinstance(m,dict)]
-        has_hymt2=any((m or "").split(":")[0]=="hy-mt2-7b" for m in models)
-        return jsonify(ok=True,models=models,has_hymt2=has_hymt2)
-    except Exception as e:
-        return jsonify(ok=False,error=str(e)),502
+        return jsonify(ok=True, **discover_ollama())
+    except Exception:
+        return jsonify(ok=False, error=f"无法连接 Ollama（{ollama_base()}），请启动后重新检测。"),502
 
 @APP.post("/api/preview")
 def api_preview():
@@ -1515,10 +1543,32 @@ def _write_task_preview(task_id,img):
     p=WORK/f'task_{task_id}'/'current_preview.jpg'; p.parent.mkdir(parents=True,exist_ok=True)
     im=img.copy(); im.thumbnail((900,1200),Image.Resampling.LANCZOS); im.save(p,format='JPEG',quality=90)
 
-def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,locked_pages=None):
+def _can_translate(box):
+    source = str(box.get("text") or "").strip()
+    return bool(source and not source.startswith("[OCR失败") and not (box.get("zh") or "").strip())
+
+
+def _restore_results(review, sheets):
+    """Reuse translations only for unchanged boxes from this session's original pages."""
+    for page, sheet in zip(review["pages"], sheets):
+        if page["name"] != sheet["name"]:
+            continue
+        rows = {r["id"]:r for r in sheet["regions"]}
+        for box in page["boxes"]:
+            row = rows.get(box["id"])
+            if not row or not row["translation"] or box.get("zh"):
+                continue
+            if box["box"] == row["box"] and box.get("text") == row["source"]:
+                box["zh"] = row["translation"]
+                box["machine_model"] = row["machine_model"]
+
+
+def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,locked_pages=None,review_id=None,terms=None):
     task_dir=WORK/f'task_{task_id}'; pages_dir=task_dir/'pages'; started=time.time(); failures=[]
     usage_total={'prompt_tokens':0,'completion_tokens':0,'total_tokens':0}
     report_pages=[]
+    cache = TranslationCache()
+    model_label = "Hy-MT2-1.8B-Q4_K_M" if model == "bundled" else model
     failed_pages=0
     src_name=archive_path or ''
     out_ext='.cbz' if str(src_name).lower().endswith('.cbz') else '.zip'; out_path=WORK/f'translated_{task_id}{out_ext}'
@@ -1549,13 +1599,15 @@ def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,
                         for x in valid: x['type']='bubble'
                         valid=build_translation_layout(img,valid)
                     _task_update(task_id,current_status='AI翻译',regions=len(valid),ocr=len(items),message=f'第 {page_no}/{total}：翻译 {len(valid)} 个区域…')
-                    trans,u,local_failures=chunked_translate(endpoint,key,model,valid,timeout,maxout,batch_size=batch) if valid else ({},{},[])
+                    trans,u,local_failures=chunked_translate(endpoint,key,model,valid,timeout,maxout,batch_size=batch,terms=terms,cache=cache) if valid else ({},{},[])
                     _task_update(task_id,current_status='AI擦字+排版',message=f'第 {page_no}/{total}：擦字与排版…')
                     drawn=_render_translations(img,valid,trans,local_failures)
                     output=_encode_output_image(img,name) if drawn else raw_bytes
                     regions=[{"id":x["id"],"box":x["box"],"source":x.get("text",""),
                               "kind":x.get("kind","bubble"),"member_boxes":x.get("member_boxes") or [x["box"]],
-                              "manual":bool(x.get("zh")), "translation":trans.get(x["id"]),"drawn":x["id"] in drawn}
+                              "manual":bool(x.get("zh") and not x.get("machine_model")),
+                              "machine_model":x.get("machine_model") if x.get("zh") else (model_label if x["id"] in trans else None),
+                              "translation":trans.get(x["id"]),"drawn":x["id"] in drawn}
                              for x in valid]
                     for k in usage_total: usage_total[k]+=int(u.get(k,0) or 0)
                     status='部分失败' if local_failures else '完成'
@@ -1583,12 +1635,17 @@ def run_batch_task(task_id,archive_path,endpoint,key,model,batch,maxout,timeout,
         # 报告只包含校对字段，不导出服务商响应正文、密钥或本地错误路径。
         issues=[{k:f[k] for k in ("page","name","kind","ids","conflict_with") if k in f} for f in failures]
         report={'task_id':task_id,'total':total,'failed_pages':failed_pages,
-                'model':'Hy-MT2-1.8B-Q4_K_M' if model=='bundled' else model,
+                'model':model_label, 'cache_hits':cache.hits,
                 'failures':issues,'usage':usage_total,'pages':report_pages}
         (task_dir/'result.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
         if APP.config.get("SAVE_RESULT"):
             folder=APP.config["SAVE_RESULT"](task_id, out_path, task_dir/"result.json")
             _task_update(task_id,result_folder=folder)
+        review = _review_get(review_id) if review_id else None
+        if review:
+            _restore_results(review, report_pages)
+            retry_count = sum(_can_translate(box) for page in review["pages"] for box in page["boxes"])
+            _task_update(task_id, retry_count=retry_count, issues=issues, model=model_label, cache_hits=cache.hits)
         _task_update(task_id,status='done',current_status='完成',failed=failed_pages,
                      message=f'全部完成：{total} 张；失败/部分失败 {failed_pages} 页；总耗时 {time.time()-started:.1f}s',
                      usage=usage_total,download=f'/api/task_download/{task_id}',report=f'/api/task_report/{task_id}')
@@ -1779,6 +1836,7 @@ def api_review_save(sid,idx):
         cleaned.append({
             'id':int(b.get('id') or i),'box':[int(x) for x in box],
             'zh':str(b.get('zh') or '').strip(),
+            'machine_model':str(b.get('machine_model') or '')[:512] or None,
             'text':str(b.get('text') or ''),'kind': 'long' if b.get('kind')=='long' else 'bubble',
             'locked':True,'member_boxes':[[int(x) for x in m] for m in members if isinstance(m,(list,tuple)) and len(m)==4] or [list(map(int,box))]
         })
@@ -1813,7 +1871,15 @@ def api_review_translate(sid):
         if not st or st.get('status')!='review': raise RuntimeError('请先完成 OCR 框选')
         endpoint=request.form.get('endpoint','').strip(); key=request.form.get('key','').strip(); model=request.form.get('model','hy-mt2-7b').strip()
         batch=int(request.form.get('batch',4)); maxout=int(request.form.get('maxout',1600)); timeout=int(request.form.get('timeout',180))
-        if not _is_ollama_endpoint(endpoint) and not key: raise RuntimeError('请填写 API Key')
+        settings = APP.config.get("TRANSLATION_SETTINGS")
+        terms = None
+        if settings:
+            if any(_can_translate(b) for p in st['pages'] for b in p['boxes']):
+                endpoint, terms = settings(model)
+            else:
+                endpoint, model = "", ""
+        elif not _is_ollama_endpoint(endpoint) and not key:
+            raise RuntimeError('请填写 API Key')
         locked=[]
         for p in st['pages']:
             boxes=p.get('boxes') or []
@@ -1822,7 +1888,7 @@ def api_review_translate(sid):
             locked.append({'name':p['name'],'path':p['path'],'boxes':boxes})
         task_id=uuid.uuid4().hex[:12]; td=WORK/f'task_{task_id}'; td.mkdir(parents=True,exist_ok=True)
         with TASK_LOCK: TASKS[task_id]={'task_id':task_id,'status':'queued','current':0,'total':len(locked),'current_name':'','current_status':'排队','completed':0,'failed':0,'message':'按人工锁定框开始翻译…','started_at':time.time()}
-        threading.Thread(target=run_batch_task,args=(task_id,None,endpoint,key,model,batch,maxout,timeout,locked),daemon=True).start()
+        threading.Thread(target=run_batch_task,args=(task_id,None,endpoint,key,model,batch,maxout,timeout,locked,sid if settings else None,terms),daemon=True).start()
         return jsonify(ok=True,task_id=task_id)
     except Exception as e:
         return jsonify(ok=False,error=str(e)),400

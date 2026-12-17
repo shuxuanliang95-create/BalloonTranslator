@@ -5,15 +5,26 @@
       <path d="M15 16h14M15 21h10" stroke="#176551" stroke-width="3"/>
     </svg>
     <div><h1>漫画翻译</h1><span>BalloonTranslator</span></div>
+    <button class="outline" id="termsButton">术语表</button>
     <button class="outline" id="openAll">打开结果文件夹</button>
   </header>
+  <dialog id="termDialog" aria-labelledby="termsHeading">
+    <h2 id="termsHeading">本机术语表</h2>
+    <label for="termsText">每行一条，按「日文=中文」填写</label>
+    <textarea id="termsText" rows="9" maxlength="30000" placeholder="先生=老师&#10;生徒会=学生会" spellcheck="false"></textarea>
+    <p class="hint">整框完全匹配时直接使用译文。句中匹配时会提示模型优先采用指定译法。保存后适用于这台电脑上的新翻译，清空并保存即可停用。</p>
+    <p role="alert" id="termError"></p>
+    <div class="actions"><button class="outline" id="cancelTerms">取消</button><button id="saveTerms">保存到本机</button></div>
+  </dialog>
   <section class="tools">
     <strong id="ocrCheck">正在加载 OCR…</strong>
     <label for="model">本地翻译模型</label>
-    <select id="model" aria-label="本地翻译模型"><option>hy-mt2-7b</option></select>
+    <select id="model" aria-label="本地翻译模型"></select>
+    <button id="probe" class="outline" disabled>试译一句</button>
     <button id="refresh" class="outline">重新检测</button>
     <button id="installModel" class="outline" hidden>下载内置模型（1.13 GB）</button>
     <div role="status" id="setup" hidden></div>
+    <div role="status" id="probeResult" hidden></div>
     <input type="hidden" id="endpoint" value="http://127.0.0.1:11434/api/chat">
     <input type="hidden" id="key" value="ollama"><input type="hidden" id="batch" value="1">
     <input type="hidden" id="maxout" value="1600"><input type="hidden" id="timeout" value="180">

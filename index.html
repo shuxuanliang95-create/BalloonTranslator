@@ -56,6 +56,7 @@
         <button type="button" class="ghost" onclick="prevPage()">上一页</button>
         <button type="button" class="ghost" onclick="nextPage()">下一页</button>
         <button type="button" class="ghost" onclick="document.getElementById('proofFile').click()">导入本页校对稿</button>
+        {% if desktop %}<button type="button" class="ghost" id="clearMachine">清空本页机翻</button>{% endif %}
         <input type="file" id="proofFile" accept=".json" hidden>
         <span class="hint" id="pageMeta"></span>
       </div>
@@ -96,7 +97,21 @@
           <div class="stat">已完成<b id="statDone">0</b></div>
           <div class="stat">失败/部分失败页<b id="statFail">0</b></div>
         </div>
-        {% if desktop %}<button id="openTask" hidden>打开本次结果文件夹</button>{% endif %}
+        {% if desktop %}
+        <div id="resultActions" hidden>
+          <div class="actions">
+            <button id="openTask" hidden>打开本次结果文件夹</button>
+            <button id="editResult" class="outline">校对译文</button>
+          </div>
+          <div id="issuePanel" hidden>
+            <div class="issueHeader">
+              <strong id="issueTitle"></strong>
+              <button class="outline" id="retryMissing" hidden>重试未译框</button>
+            </div>
+            <div id="issues"></div>
+          </div>
+        </div>
+        {% endif %}
         <a id="download" style="display:none;margin-top:10px" target="_blank">下载完成的 ZIP / CBZ</a>
         <a id="report" style="display:none;margin:10px 0 0 12px" download>下载校对报告（JSON）</a>
       </div>
@@ -108,7 +123,7 @@
         <div id="queue" class="queue"></div>
       </div>
     </div>
-    <div class="hint" style="margin-top:8px">翻译失败的页面保留原图，继续处理下一页。{% if desktop %}结果与校对报告自动保存在 %LOCALAPPDATA%\BalloonTranslator\Results。{% endif %}</div>
+    <div class="hint" style="margin-top:8px">未能写入的区域保留原文，其他区域继续处理。{% if desktop %}结果与校对报告自动保存在 %LOCALAPPDATA%\BalloonTranslator\Results。{% endif %}</div>
   </div>
 </div>
 <script src="/static/app.js"></script>

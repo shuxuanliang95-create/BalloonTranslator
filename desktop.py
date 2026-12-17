@@ -37,12 +37,68 @@ def desktop_app(work, results, ticket):
     import app
     from flask import abort, jsonify, redirect, request, send_file
 
+    from desktop_local import discover_ollama, load_preferences, parse_terms, save_preferences
     from local_engine import LocalEngine, ENDPOINT
     engine = LocalEngine(results.parent)
     app.WORK = work
     server = app.APP
     server.config["DESKTOP"] = True
     server.config["LOCAL_ENGINE"] = engine
+
+    preferences = results.parent / "preferences.json"
+    settings_lock = threading.Lock()
+
+    @server.route("/desktop/preferences", methods=["GET", "POST"])
+    def preferences_api():
+        with settings_lock:
+            data = load_preferences(preferences)
+            if request.method == "POST":
+                change = request.get_json(silent=True)
+                if not isinstance(change, dict):
+                    return jsonify(ok=False, error="设置格式错误"), 400
+                try:
+                    data.update({k:change[k] for k in data if k in change})
+                    save_preferences(preferences, data)
+                except ValueError as exc:
+                    return jsonify(ok=False, error=str(exc)), 400
+                except OSError:
+                    return jsonify(ok=False, error="无法写入本机设置，请检查磁盘空间和权限。"), 500
+            return jsonify(ok=True, **data)
+
+    def translation_settings(model):
+        if model == "bundled":
+            endpoint = ENDPOINT
+        else:
+            try:
+                available = discover_ollama()
+            except Exception as exc:
+                raise ValueError("连不上本机 Ollama，请启动后点「重新检测」。") from exc
+            if model not in available["models"]:
+                raise ValueError("本机找不到所选模型，请重新检测并选择。")
+            endpoint = available["endpoint"]
+        return endpoint, parse_terms(load_preferences(preferences)["terms"])
+
+    server.config["TRANSLATION_SETTINGS"] = translation_settings
+
+    @server.post("/desktop/probe")
+    def test_translation():
+        import requests
+        model = request.form.get("model", "")
+        source = "こんにちは、今日はいい天気ですね。"
+        try:
+            endpoint, _ = translation_settings(model)
+            result, _ = app._translate_unit_batch(endpoint, "", model, [{"id":1, "text":source}], 120, 192)
+            translated = result.get(1, "")
+            if not translated or not any("一" <= c <= "鿿" for c in translated) or "こんにちは" in translated:
+                return jsonify(ok=False, error="模型未返回有效中文，请切换翻译模型。"), 422
+            return jsonify(ok=True, source=source, translation=translated)
+        except requests.Timeout:
+            message = "模型响应超时，请检查内存占用或换用较小模型。"
+        except requests.RequestException:
+            message = "本地服务连接失败，请重新检测。"
+        except (ValueError, RuntimeError) as exc:
+            message = str(exc)[:200]
+        return jsonify(ok=False, error=message), 503
 
     @server.get("/desktop/engine")
     def engine_status():
@@ -156,7 +212,7 @@ def main(base, smoke):
             if smoke:
                 def check_window():
                     try:
-                        if window.evaluate_js('document.getElementById("quick") !== null && typeof startReview === "function"'):
+                        if window.evaluate_js('document.getElementById("probe") !== null && typeof showCompleted === "function" && typeof startReview === "function"'):
                             loaded.set()
                     finally:
                         window.destroy()
